@@ -7,7 +7,8 @@ import { Layout, type PageCtx, SUPPORT_EMAIL } from "./views.tsx";
 
 const OPERATOR = "Paworld Labs LLC";
 const CONTACT = SUPPORT_EMAIL;
-const UPDATED = "November 16, 2026";
+const PRIVACY_UPDATED = "December 16, 2026";
+const TERMS_UPDATED = "November 16, 2026";
 
 const Contact: FC = () => <a href={`mailto:${CONTACT}`}>{CONTACT}</a>;
 
@@ -15,7 +16,7 @@ export const PrivacyPage: FC<{ ctx: PageCtx }> = ({ ctx }) => (
   <Layout ctx={ctx} title="Privacy Policy" description="What GitDex collects, what is public, and how to remove your data.">
     <article class="narrow wide legal">
       <h1>Privacy Policy</h1>
-      <p class="muted">Last updated: {UPDATED}</p>
+      <p class="muted">Last updated: {PRIVACY_UPDATED}</p>
       <p>
         GitDex (gitdex.ai) is a public directory of software, software requests and proposed solutions, operated by {OPERATOR}.
         This policy explains what we collect, what becomes public, and the choices you have. Questions: <Contact />.
@@ -61,7 +62,9 @@ export const PrivacyPage: FC<{ ctx: PageCtx }> = ({ ctx }) => (
           tracked links you create. None of this is public. Deleting the key or disconnecting an app on your account page
           removes it. If you also link a Google account, we ask Google only for read-only access to Search Console and
           Google Analytics, store the resulting grant encrypted, and use it only to read the statistics of the sites you
-          linked to your apps when you or your AI client ask. We do not store those statistics; we store which pages of
+          linked to your apps when you or your AI client ask. The statistics are returned to the AI client you
+          authorized, whose provider handles them under its own terms. We do not sell them, use them for advertising or
+          share them with anyone else. We do not store those statistics; we store which pages of
           your site were changed and why. GitDex's use of information received from Google APIs adheres to the Google API
           Services User Data Policy, including the Limited Use requirements. Removing the link on your account page
           deletes the grant and asks Google to revoke it.
@@ -135,7 +138,7 @@ export const TermsPage: FC<{ ctx: PageCtx }> = ({ ctx }) => (
   <Layout ctx={ctx} title="Terms of Service" description="Rules for using GitDex.">
     <article class="narrow wide legal">
       <h1>Terms of Service</h1>
-      <p class="muted">Last updated: {UPDATED}</p>
+      <p class="muted">Last updated: {TERMS_UPDATED}</p>
       <p>
         These terms govern your use of GitDex (gitdex.ai), operated by {OPERATOR}. By using GitDex, including through an AI
         client, API or MCP connection, you agree to them.
