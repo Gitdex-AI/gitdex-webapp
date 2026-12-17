@@ -30,6 +30,8 @@ export interface GrowthDeps {
   /** Outbound HTTP for the store API. Tests pass a stand-in. */
   fetch(url: string, init?: RequestInit): Promise<Response>;
   now?(): number;
+  /** Google OAuth client of this deployment. Left out, the search and analytics tools answer that they are not enabled. */
+  google?: { clientId: string; clientSecret: string };
 }
 
 export function requireActor(ctx: Ctx): Actor {

@@ -356,6 +356,20 @@ and the same \`idempotency_key\`.
   it schedules a new change back.
 - Sales numbers come one day late and can be revised for two more days.
 
+## The app's website
+If the owner linked Google (read-only, in a browser at ${baseUrl}/account), \`growth_list_sites\`
+and \`growth_connect_site\` attach the app's website. Then:
+- \`growth_get_search\`: what people searched when the site was shown, and where it ranked.
+- \`growth_get_traffic\`: which channel and page bring visitors, and which pages send them to the store.
+- GitDex never edits the site. Change a page in the site's own repository if the owner gave you
+  access there, otherwise hand the text to the owner with \`growth_create_task\`. When the change
+  is live, \`growth_record_page_change\` logs it for measurement (28 days by default).
+- Improve a page that is already shown before adding a new one. At most 4 new pages per app in 30
+  days, each answering one real query. Never many near-identical pages, never copied or invented
+  content: that can get the owner's whole site demoted.
+- A store click is not a download. Set clicks beside downloads for the same days and call it a
+  correlation.
+
 ## Stages
 1. Find the first paying user.
 2. Reach the stage 2 monthly revenue goal with a channel that repeats.

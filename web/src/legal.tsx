@@ -59,7 +59,12 @@ export const PrivacyPage: FC<{ ctx: PageCtx }> = ({ ctx }) => (
           connected. For those apps we store daily download, purchase and proceeds numbers read from Apple, the changes
           made to the listing and prices with what they replaced, the steps written for you, and visit counts of the
           tracked links you create. None of this is public. Deleting the key or disconnecting an app on your account page
-          removes it.
+          removes it. If you also link a Google account, we ask Google only for read-only access to Search Console and
+          Google Analytics, store the resulting grant encrypted, and use it only to read the statistics of the sites you
+          linked to your apps when you or your AI client ask. We do not store those statistics; we store which pages of
+          your site were changed and why. GitDex's use of information received from Google APIs adheres to the Google API
+          Services User Data Policy, including the Limited Use requirements. Removing the link on your account page
+          deletes the grant and asks Google to revoke it.
         </li>
         <li><b>Notification preferences</b> and the in-app notifications generated for you.</li>
       </ul>

@@ -40,7 +40,7 @@ export interface Mandate {
   price_max: number | null;
 }
 
-interface AppRow {
+export interface AppRow {
   id: string;
   user_id: string;
   software_id: string | null;
@@ -54,12 +54,12 @@ interface AppRow {
   created_at: string;
 }
 
-function deps(ctx: Ctx): GrowthDeps {
+export function deps(ctx: Ctx): GrowthDeps {
   if (!ctx.growth) throw new GitdexError("INVALID_STATE", "The growth tools are not enabled on this GitDex deployment.");
   return ctx.growth;
 }
 
-function requireSession(ctx: Ctx): Actor {
+export function requireSession(ctx: Ctx): Actor {
   const actor = requireActor(ctx);
   if (actor.via !== "session") {
     throw new GitdexError(
@@ -70,11 +70,11 @@ function requireSession(ctx: Ctx): Actor {
   return actor;
 }
 
-function today(ctx: Ctx): Date {
+export function today(ctx: Ctx): Date {
   return new Date(ctx.growth?.now?.() ?? Date.now());
 }
 
-const isoDay = (date: Date) => date.toISOString().slice(0, 10);
+export const isoDay = (date: Date) => date.toISOString().slice(0, 10);
 
 function number(v: Validator, field: string, opts: { min: number; max: number; required?: boolean }): number | null {
   const raw = v.input[field];
@@ -188,7 +188,7 @@ export async function deleteStoreKey(ctx: Ctx) {
 const APP_COLUMNS =
   `a.id, a.user_id, a.software_id, a.store_app_id, a.name, a.bundle_id, a.sku, a.stage, a.mandate, a.last_run_at, a.created_at`;
 
-async function loadApp(ctx: Ctx, actor: Actor, appId: string): Promise<AppRow> {
+export async function loadApp(ctx: Ctx, actor: Actor, appId: string): Promise<AppRow> {
   const app = await one<AppRow>(ctx.db, `select ${APP_COLUMNS} from growth_apps a where a.id = $1::text and a.user_id = $2::uuid`, [
     appId,
     actor.id,
@@ -237,7 +237,23 @@ export async function listApps(ctx: Ctx) {
   const items = await rows<AppRow>(ctx.db, `select ${APP_COLUMNS} from growth_apps a where a.user_id = $1::uuid order by a.created_at`, [
     actor.id,
   ]);
-  return { enabled: Boolean(ctx.growth), store_key: await keyStatus(ctx, actor.id), items: items.map(publicApp) };
+  const sites = await rows<{ app_id: string; site_url: string; search_site: string | null; analytics_property: string | null }>(
+    ctx.db,
+    `select s.app_id, s.site_url, s.search_site, s.analytics_property from growth_sites s where s.user_id = $1::uuid`,
+    [actor.id],
+  );
+  const siteOf = new Map(sites.map((site) => [site.app_id, site]));
+  return {
+    enabled: Boolean(ctx.growth),
+    store_key: await keyStatus(ctx, actor.id),
+    items: items.map((app) => {
+      const site = siteOf.get(app.id);
+      return {
+        ...publicApp(app),
+        site: site ? { url: site.site_url, search_console: Boolean(site.search_site), analytics: Boolean(site.analytics_property) } : null,
+      };
+    }),
+  };
 }
 
 export async function connectApp(ctx: Ctx, input: unknown, opts: WriteOptions) {
@@ -465,7 +481,7 @@ function authorization(app: AppRow): string {
     : "Show the owner this preview and call again with confirmed=true only after they approve it in their own words.";
 }
 
-async function recordChange(
+export async function recordChange(
   ctx: Ctx,
   app: AppRow,
   change: { kind: string; summary: string; reason: string | null; before: unknown; after: unknown; status: string; measureDays: number; reverts?: string },
@@ -759,6 +775,9 @@ export async function rollbackChange(ctx: Ctx, input: unknown, opts: WriteOption
   );
   if (!change) throw new GitdexError("NOT_FOUND", `No change "${changeId}" on this account. Use growth_list_changes.`);
   if (change.kind === "rollback") throw new GitdexError("INVALID_STATE", "This entry is itself an undo. Make a new change instead.");
+  if (change.kind === "page") {
+    throw new GitdexError("INVALID_STATE", "A change to the owner's own site was made outside GitDex and is undone there (for example by reverting it in the site's repository). Record the revert with growth_record_page_change.");
+  }
   if (change.status === "rolled_back") throw new GitdexError("INVALID_STATE", "This change was already undone.");
   const app = await loadApp(ctx, actor, change.app_id);
   const store = await storeFor(ctx, actor);
@@ -1015,6 +1034,12 @@ export async function getDue(ctx: Ctx, input: unknown) {
     [app.stage],
   );
 
+  const site = await one<{ site_url: string; search_site: string | null; analytics_property: string | null }>(
+    ctx.db,
+    `select s.site_url, s.search_site, s.analytics_property from growth_sites s where s.app_id = $1::text`,
+    [app.id],
+  );
+
   const lastRun = app.last_run_at ? new Date(app.last_run_at) : null;
   const daysSince = lastRun ? Math.floor((now.getTime() - lastRun.getTime()) / 86400000) : null;
   await ctx.db.query(`update growth_apps set last_run_at = now() where id = $1::text`, [app.id]);
@@ -1031,6 +1056,9 @@ export async function getDue(ctx: Ctx, input: unknown) {
       days_since_last_run: daysSince,
       schedule_looks_stopped: daysSince !== null && daysSince > STALE_RUN_DAYS,
     },
+    site: site
+      ? { url: site.site_url, search_console: Boolean(site.search_site), analytics: Boolean(site.analytics_property) }
+      : { linked: false, note: "No website is linked. If the app has one, growth_list_sites and growth_connect_site add search and visitor numbers to the picture." },
     measure_now: dueChanges,
     waiting_for_measurement: waiting,
     owner_steps_open: tasks,
