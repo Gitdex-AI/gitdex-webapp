@@ -276,6 +276,11 @@ describe("growth endpoint", () => {
     assert.match(preview.data.error.details.preview.in_words, /every change is shown to the owner first/);
     assert.equal((await h.db.query(`select count(*)::int as n from growth_apps`))[0].n, 0);
 
+    // Asking for "auto" is itself something only the owner can approve.
+    const auto = await connect("alice-oauth", { autonomy: "auto" });
+    assert.equal(auto.data.error.code, "CONFIRMATION_REQUIRED");
+    assert.match(auto.data.error.recovery, /Do not set confirmed=true on your own/);
+
     const autoWithoutRange = await connect("alice-oauth", { allow_price: true, autonomy: "auto", confirmed: true });
     assert.equal(autoWithoutRange.data.error.code, "VALIDATION_FAILED");
 
@@ -330,6 +335,7 @@ describe("growth endpoint", () => {
     const preview = await grow("growth_update_listing", args);
     assert.equal(preview.data.error.code, "CONFIRMATION_REQUIRED");
     assert.match(preview.data.error.message, /Show the owner this preview/);
+    assert.match(preview.data.error.recovery, /Do not set confirmed=true on your own/);
     assert.deepEqual(preview.data.error.details.preview.changes[0], { field: "promotional_text", target: "live", version: "1.2.2", from: "", to: args.promotional_text, editable_now: true });
     assert.equal(fake.calls.filter((c) => c.method === "PATCH").length, 0);
 
@@ -472,6 +478,15 @@ describe("growth endpoint", () => {
     await h.db.query(`update growth_apps set mandate = mandate || '{"allow_listing": true, "autonomy": "auto"}'::jsonb where id = $1`, [appId]);
     const preview = await grow("growth_update_listing", { app_id: appId, promotional_text: "Another line.", reason: "Trying a second seasonal line.", idempotency_key: newKey() });
     assert.match(preview.data.error.message, /without being asked each time/);
+    // The advice follows the mandate too, and does not ask for an approval the owner already gave.
+    assert.match(preview.data.error.recovery, /retry with confirmed=true/);
+    assert.doesNotMatch(preview.data.error.recovery, /on your own|explicit approval/);
+
+    // Who confirms is the mandate's decision only for changes inside it; connecting always needs the owner.
+    const tools = (await h.mcp("tools/list", {}, { as: "alice", grow: true })).body.result.tools;
+    const confirmed = (name: string) => tools.find((t: any) => t.name === name).inputSchema.properties.confirmed.description;
+    for (const name of ["growth_update_listing", "growth_set_subscription_price", "growth_rollback_change"]) assert.match(confirmed(name), /with 'auto', you may set it/);
+    for (const name of ["growth_connect_app", "growth_connect_site"]) assert.match(confirmed(name), /Never set it on your own initiative/);
   });
 
   test("a run returns what is due, proposes a schedule once, and records measurements", async () => {

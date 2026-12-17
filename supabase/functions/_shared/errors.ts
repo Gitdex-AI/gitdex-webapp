@@ -45,12 +45,15 @@ const RECOVERY: Record<ErrorCode, string> = {
 export class GitdexError extends Error {
   code: ErrorCode;
   details?: Record<string, unknown>;
+  /** Replaces the general advice of the code where this case needs another. */
+  recovery?: string;
 
-  constructor(code: ErrorCode, message: string, details?: Record<string, unknown>) {
+  constructor(code: ErrorCode, message: string, details?: Record<string, unknown>, recovery?: string) {
     super(message);
     this.name = "GitdexError";
     this.code = code;
     this.details = details;
+    this.recovery = recovery;
   }
 
   get status(): number {
@@ -62,7 +65,7 @@ export class GitdexError extends Error {
       error: {
         code: this.code,
         message: this.message,
-        recovery: RECOVERY[this.code],
+        recovery: this.recovery ?? RECOVERY[this.code],
         ...(this.details ? { details: this.details } : {}),
       },
     };

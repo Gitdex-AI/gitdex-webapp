@@ -94,6 +94,8 @@ export interface Operation {
   kind: "read" | "write";
   /** Write needs `confirmed: true`; without it the server returns a preview. */
   confirm: boolean;
+  /** The app's mandate decides who confirms: the owner each time, or the client. */
+  byMandate?: boolean;
   /** Write needs an idempotency key (header on REST, argument on MCP). */
   idempotent: boolean;
   /** Exposed as an MCP tool. Account plumbing stays REST/Web only. */
@@ -182,11 +184,18 @@ const changeNote = str("One sentence saying what changed and why. Shown publicly
 const EDIT_RULES =
   "Send only the fields that change; everything else stays as it is. If any text field changes, the old translation no longer matches: send `translations` again for the other language or it is dropped. NOTHING IS ERASED: the version being replaced stays publicly visible in the record's history, so an edit cannot be used to hide what was published (to take down private or unlawful text, tell the user to report the record). FLOW: call WITHOUT confirmed to get the preview showing the new values next to the ones they replace, show it, get explicit approval, then call with confirmed=true and the same idempotency_key.";
 
-export const CONFIRMED_SCHEMA: Schema = {
+const CONFIRMED_SCHEMA: Schema = {
   type: "boolean",
   description:
     "Set true ONLY after the user has seen the exact preview returned by a call without it and explicitly approved. Never set it on your own initiative.",
 };
+/** For changes inside an app's mandate, where the owner may have allowed the client to confirm by itself. */
+const CONFIRMED_BY_MANDATE_SCHEMA: Schema = {
+  type: "boolean",
+  description:
+    "Never set it on the first call: that call returns the preview. Then follow the preview: with mandate autonomy 'ask', set true only after the owner saw the preview and approved; with 'auto', you may set it for a change you can justify, and must report it.",
+};
+export const confirmedSchema = (op: Operation): Schema => (op.byMandate ? CONFIRMED_BY_MANDATE_SCHEMA : CONFIRMED_SCHEMA);
 export const IDEMPOTENCY_SCHEMA: Schema = {
   type: "string",
   minLength: 8,
@@ -1083,6 +1092,7 @@ export const OPERATIONS: Operation[] = [
     access: "user",
     kind: "write",
     confirm: true,
+    byMandate: true,
     idempotent: true,
     mcp: true,
     surface: "grow",
@@ -1113,6 +1123,7 @@ export const OPERATIONS: Operation[] = [
     access: "user",
     kind: "write",
     confirm: true,
+    byMandate: true,
     idempotent: true,
     mcp: true,
     surface: "grow",
@@ -1155,6 +1166,7 @@ export const OPERATIONS: Operation[] = [
     access: "user",
     kind: "write",
     confirm: true,
+    byMandate: true,
     idempotent: true,
     mcp: true,
     surface: "grow",
@@ -1490,7 +1502,7 @@ export function findOperation(name: string): Operation | undefined {
 export function toolInputSchema(op: Operation): Schema {
   const properties: Record<string, Schema> = { ...op.properties };
   const required = [...op.required];
-  if (op.confirm) properties.confirmed = CONFIRMED_SCHEMA;
+  if (op.confirm) properties.confirmed = confirmedSchema(op);
   if (op.idempotent) {
     properties.idempotency_key = IDEMPOTENCY_SCHEMA;
     required.push("idempotency_key");

@@ -1,7 +1,7 @@
 // OpenAPI 3.1 document generated from the operation registry.
 
 import { ERROR_CODES, ERROR_HTTP_STATUS } from "./errors.ts";
-import { CONFIRMED_SCHEMA, IDEMPOTENCY_SCHEMA, OPERATIONS } from "./operations.ts";
+import { confirmedSchema, IDEMPOTENCY_SCHEMA, OPERATIONS } from "./operations.ts";
 
 export function buildOpenApi(baseUrl: string): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
@@ -41,7 +41,7 @@ export function buildOpenApi(baseUrl: string): Record<string, unknown> {
         description: IDEMPOTENCY_SCHEMA.description,
       });
     }
-    if (op.confirm) bodyProps.confirmed = CONFIRMED_SCHEMA;
+    if (op.confirm) bodyProps.confirmed = confirmedSchema(op);
 
     const errorCodes = new Set<string>(["VALIDATION_FAILED", "RATE_LIMITED", "NOT_FOUND"]);
     if (op.access === "user") {

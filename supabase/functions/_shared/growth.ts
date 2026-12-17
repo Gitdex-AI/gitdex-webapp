@@ -484,6 +484,18 @@ function authorization(app: AppRow): string {
     : "Show the owner this preview and call again with confirmed=true only after they approve it in their own words.";
 }
 
+/** The preview of a change the mandate covers. Message and recovery must give the same answer about who confirms. */
+function changePreview(app: AppRow, details: Record<string, unknown>): GitdexError {
+  return new GitdexError(
+    "CONFIRMATION_REQUIRED",
+    authorization(app),
+    details,
+    app.mandate.autonomy === "auto"
+      ? "Check details.preview. If the app's numbers support the change, retry with confirmed=true and the same idempotency_key, and report it to the owner afterwards. If you are not sure, or the owner asked to see this one first, show them the preview and wait."
+      : undefined,
+  );
+}
+
 export async function recordChange(
   ctx: Ctx,
   app: AppRow,
@@ -637,7 +649,7 @@ export async function updateListing(ctx: Ctx, input: unknown, opts: WriteOptions
   if (!opts.confirmed) {
     const { listing } = await store.listingRefs(app.store_app_id, useLocale);
     const changes = plannedChanges(listing, wanted, promoTargetFor(listing, chosen));
-    throw new GitdexError("CONFIRMATION_REQUIRED", authorization(app), {
+    throw changePreview(app, {
       preview: {
         app: app.name,
         locale: useLocale,
@@ -731,7 +743,7 @@ export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: Write
   const raises = currentValue !== null && price! > currentValue;
 
   if (!opts.confirmed) {
-    throw new GitdexError("CONFIRMATION_REQUIRED", authorization(app), {
+    throw changePreview(app, {
       preview: {
         app: app.name,
         subscription: { id: resolved.subscription.id, name: resolved.subscription.name, period: resolved.subscription.period },
@@ -836,7 +848,7 @@ export async function rollbackChange(ctx: Ctx, input: unknown, opts: WriteOption
     }
     if (!opts.confirmed) {
       const changes = plannedChanges(listing, wanted, promoTargetFor(listing, promoTarget));
-      throw new GitdexError("CONFIRMATION_REQUIRED", authorization(app), {
+      throw changePreview(app, {
         preview: { app: app.name, undo_of: change.summary, locale, restores: previous, changes, reason },
         user_prompt: `Put the listing of "${app.name}" back to what it was before this change?`,
       });
@@ -864,7 +876,7 @@ export async function rollbackChange(ctx: Ctx, input: unknown, opts: WriteOption
   // Going back to a price the owner already had is allowed even when the range was narrowed since.
   const resolved = await resolvePrice(ctx, store, app, subscriptionId, oldPrice, false);
   if (!opts.confirmed) {
-    throw new GitdexError("CONFIRMATION_REQUIRED", authorization(app), {
+    throw changePreview(app, {
       preview: {
         app: app.name,
         undo_of: change.summary,
