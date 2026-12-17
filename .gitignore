@@ -14,3 +14,6 @@ web/public/assets/app.js
 
 # Deployment-specific worker config; copy web/wrangler.example.jsonc.
 web/wrangler.jsonc
+
+# Local key files. Never commit.
+/keys/
