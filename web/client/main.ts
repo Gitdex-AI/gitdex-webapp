@@ -474,6 +474,128 @@ function listOrEmpty(items: Node[]): Node {
   return items.length ? el("ul", { class: "rows compact" }, ...items) : el("p", { class: "empty" }, S.empty);
 }
 
+/**
+ * Growth: the account's App Store Connect key and the apps an AI client may work on.
+ * The key is typed here and nowhere else; the server never sends it back.
+ */
+async function growthSection(): Promise<HTMLElement | null> {
+  const [key, apps] = await Promise.all([api("GET", "/growth/store-key"), api("GET", "/growth/apps")]);
+  if (key.status !== 200 || !key.body?.enabled) return null;
+
+  const status = el("p", {});
+  const appList = el("div", {});
+  const saved = el("span", { class: "muted" });
+
+  const renderKey = (state: any) => {
+    const text = state.connected
+      ? el("span", {}, `${S.growthKeyStored} `, el("code", {}, state.key_id), state.sales_reports ? "" : ` · ${S.growthNoVendor}`, " ")
+      : el("span", { class: "muted" }, S.growthKeyNone);
+    status.replaceChildren(
+      text,
+      ...(state.connected
+        ? [el(
+          "button",
+          {
+            class: "button small danger",
+            type: "button",
+            click: async () => {
+              if (!confirm(S.growthKeyDeleteConfirm)) return;
+              const res = await api("DELETE", "/growth/store-key");
+              if (res.status === 200) renderKey({ connected: false });
+            },
+          },
+          S.growthKeyDelete,
+        )]
+        : []),
+    );
+  };
+  const renderApps = (items: any[]) => {
+    appList.replaceChildren(
+      items.length
+        ? el(
+          "ul",
+          { class: "rows compact" },
+          ...items.map((app) => {
+            const m = app.mandate ?? {};
+            const limits = [
+              m.allow_listing ? S.growthMayListing : null,
+              m.allow_price ? `${S.growthMayPrice} ${m.price_min ?? "?"}–${m.price_max ?? "?"} USD` : null,
+              m.autonomy === "auto" ? S.growthAuto : S.growthAsk,
+            ].filter(Boolean).join(" · ");
+            return el(
+              "li",
+              { class: "row" },
+              el("div", { class: "row-main" }, el("b", {}, app.name), " ", el("span", { class: "muted" }, limits)),
+              el(
+                "button",
+                {
+                  class: "button small",
+                  type: "button",
+                  click: async () => {
+                    if (!confirm(S.growthDisconnectConfirm)) return;
+                    await api("DELETE", `/growth/apps/${app.app_id}`);
+                    renderApps((await api("GET", "/growth/apps")).body?.items ?? []);
+                  },
+                },
+                S.growthDisconnect,
+              ),
+            );
+          }),
+        )
+        : el("p", { class: "empty" }, S.growthNoApps),
+    );
+  };
+  renderKey(key.body);
+  renderApps(apps.body?.items ?? []);
+
+  const issuer = el("input", { type: "text", required: true, maxlength: "80", autocomplete: "off", spellcheck: "false" });
+  const keyId = el("input", { type: "text", required: true, maxlength: "40", autocomplete: "off", spellcheck: "false" });
+  const vendor = el("input", { type: "text", maxlength: "20", inputmode: "numeric", autocomplete: "off" });
+  const privateKey = el("textarea", { required: true, rows: "6", maxlength: "6000", autocomplete: "off", spellcheck: "false", placeholder: "-----BEGIN PRIVATE KEY-----" });
+  const form = el(
+    "form",
+    {
+      class: "form",
+      submit: async (event: Event) => {
+        event.preventDefault();
+        saved.textContent = S.working;
+        const res = await api("POST", "/growth/store-key", {
+          issuer_id: issuer.value.trim(),
+          key_id: keyId.value.trim(),
+          vendor_number: vendor.value.trim() || undefined,
+          private_key: privateKey.value,
+        });
+        if (res.status !== 200) {
+          const fields = (res.body?.error?.details?.fields ?? []).map((f: any) => `${f.field}: ${f.issue}`).join("; ");
+          saved.textContent = [res.body?.error?.message ?? S.error, fields].filter(Boolean).join(" ");
+          return;
+        }
+        // The key leaves this page as soon as it is stored.
+        privateKey.value = "";
+        saved.textContent = S.growthKeySaved;
+        renderKey(res.body);
+      },
+    },
+    el("label", { class: "field" }, el("span", {}, S.growthIssuer), issuer),
+    el("label", { class: "field" }, el("span", {}, S.growthKeyId), keyId),
+    el("label", { class: "field" }, el("span", {}, S.growthVendor), vendor),
+    el("label", { class: "field" }, el("span", {}, S.growthPrivateKey), privateKey),
+    el("p", { class: "dialog-actions start" }, el("button", { class: "button small", type: "submit" }, S.growthKeySave), saved),
+  );
+
+  return section(
+    S.growth,
+    el("p", { class: "muted" }, S.growthIntro),
+    el("pre", { class: "code" }, el("code", {}, `${location.origin}/mcp/grow`)),
+    el("p", { class: "warn" }, S.growthWarn),
+    status,
+    el("details", {}, el("summary", {}, S.growthKeyForm), el("p", { class: "muted" }, S.growthKeyHelp), form),
+    el("h3", {}, S.growthApps),
+    el("p", { class: "muted" }, S.growthAppsIntro),
+    appList,
+  );
+}
+
 async function initAccount(root: HTMLElement): Promise<void> {
   if (!session) return goToLogin();
   root.replaceChildren(el("p", { class: "muted" }, S.working));
@@ -627,6 +749,8 @@ async function initAccount(root: HTMLElement): Promise<void> {
     el("p", { class: "dialog-actions start" }, el("button", { class: "button small", type: "submit" }, S.passwordSet), passwordSaved),
   );
 
+  const growth = await growthSection();
+
   root.replaceChildren(
     section(S.account, profile),
     section(S.notifications, notes.length ? markRead : null, listOrEmpty(notes)),
@@ -636,6 +760,7 @@ async function initAccount(root: HTMLElement): Promise<void> {
     section(S.mySubscriptions, listOrEmpty(subscriptions)),
     section(S.passwordSection, el("p", { class: "muted" }, S.passwordIntro), passwordForm),
     section(S.tokens, el("p", { class: "muted" }, S.tokensIntro), tokenList, tokenForm, tokenOut),
+    ...(growth ? [growth] : []),
     el("p", { class: "dialog-actions start" }, signOut, user.is_admin ? link("/admin", S.adminLink) : null),
   );
 }

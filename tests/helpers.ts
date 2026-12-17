@@ -4,6 +4,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import { readdirSync, readFileSync } from "node:fs";
 import { createApp } from "../supabase/functions/_shared/app.ts";
+import type { GrowthDeps } from "../supabase/functions/_shared/common.ts";
 import type { Db, Param } from "../supabase/functions/_shared/db.ts";
 
 export const BASE = "https://gitdex.test";
@@ -33,11 +34,18 @@ export interface Harness {
   userId(name: string): string;
   /** Call the REST API. `as` is a user name from USERS, a raw bearer token, or null for anonymous. */
   api(method: string, path: string, opts?: { as?: string | null; body?: unknown; key?: string; headers?: Record<string, string> }): Promise<{ status: number; body: any; headers: Headers }>;
-  /** Call an MCP method on /mcp (or /mcp/public). */
-  mcp(method: string, params?: unknown, opts?: { as?: string | null; publicEndpoint?: boolean }): Promise<{ status: number; body: any; headers: Headers }>;
+  /** Call an MCP method on /mcp (or /mcp/public, or /mcp/grow). */
+  mcp(method: string, params?: unknown, opts?: McpOpts): Promise<{ status: number; body: any; headers: Headers }>;
   /** Call an MCP tool and return the decoded structured result. */
-  tool(name: string, args: Record<string, unknown>, opts?: { as?: string | null; publicEndpoint?: boolean }): Promise<{ isError: boolean; data: any }>;
+  tool(name: string, args: Record<string, unknown>, opts?: McpOpts): Promise<{ isError: boolean; data: any }>;
   close(): Promise<void>;
+}
+
+export interface McpOpts {
+  as?: string | null;
+  publicEndpoint?: boolean;
+  /** The growth endpoint, /mcp/grow. */
+  grow?: boolean;
 }
 
 let keyCounter = 0;
@@ -46,7 +54,7 @@ export function newKey(): string {
   return `test-key-${keyCounter}-${Math.random().toString(16).slice(2)}`;
 }
 
-export async function createHarness(): Promise<Harness> {
+export async function createHarness(options: { growth?: GrowthDeps } = {}): Promise<Harness> {
   const pg = new PGlite();
   // Minimal stand-ins for the Supabase-managed objects the migration references.
   await pg.exec(`
@@ -68,6 +76,7 @@ export async function createHarness(): Promise<Harness> {
     baseUrl: BASE,
     authServer: "https://auth.gitdex.test/auth/v1",
     proxySecret: "proxy-secret",
+    growth: options.growth,
     verifyJwt: (token) => {
       const user = USERS[token.replace(/^jwt-/, "").replace(/-oauth$/, "")];
       if (!token.startsWith("jwt-") || !user) return Promise.resolve(null);
@@ -105,7 +114,7 @@ export async function createHarness(): Promise<Harness> {
     },
     mcp: (method, params, opts = {}) =>
       send(
-        new Request(`${BASE}/mcp${opts.publicEndpoint ? "/public" : ""}`, {
+        new Request(`${BASE}/mcp${opts.publicEndpoint ? "/public" : opts.grow ? "/grow" : ""}`, {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...authHeader(opts.as) },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),

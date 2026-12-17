@@ -45,12 +45,20 @@ ChatGPT / Claude / Codex / any MCP client          Browser
 |---|---|
 | MCP (Streamable HTTP, sign-in) | `/mcp` |
 | MCP (read-only, anonymous) | `/mcp/public` |
+| MCP for growing your own app (sign-in) | `/mcp/grow` |
 | REST | `/api/v1/*` |
 | OpenAPI | `/openapi.json` |
-| Agent guide and workflows | `/ai/guide.md`, `/ai/{find,request,submit,solve,confirm}.md` |
+| Agent guide and workflows | `/ai/guide.md`, `/ai/{find,request,submit,solve,confirm,grow}.md` |
+| Tracked link (growth) | `/go/{slug}` |
 | Web | `/`, `/software`, `/requests`, `/solutions/{id}`, `/users/{id}`, `/history/{type}/{id}`, `/connect`, `/account`, `/admin` |
 
 Authentication for writes: a Supabase session (web), an OAuth access token issued by Supabase's OAuth 2.1 server (remote MCP clients), or a personal API token `gdx_…` created on `/account`.
+
+### Growth (`/mcp/grow`)
+
+A developer stores their own App Store Connect team key on `/account` (browser session only, encrypted at rest, never returned), then lets their own AI client connect an app with a mandate they approve: may it change the listing, may it change prices and in which range, and must it ask before each change. Inside that mandate the client reads sales, changes listing text and United States subscription prices, undoes changes, hands the owner the steps only a person can do, and records what each change did. GitDex stores the state and makes the store calls; it runs no model and never acts on a schedule of its own, so the client proposes a scheduled task to the owner in its own app.
+
+Limits worth knowing: name, subtitle, keywords and description only change on a version being prepared for submission (the store's rule); prices change for the United States storefront only; an OAuth client authorized for `/mcp` can also call `/mcp/grow` for the same account, so the mandate, not the endpoint, is the boundary. Stage suggestions are rows in `growth_playbook`, maintained in the database by the operator and not part of this repository.
 
 ## Develop
 
@@ -79,7 +87,7 @@ supabase config push   # auth settings from supabase/config.toml
 npm run deploy:web     # Cloudflare Worker + static assets
 ```
 
-Function secrets: `GITDEX_BASE_URL`, `GITDEX_PROXY_SECRET`. Worker secret: `GITDEX_PROXY_SECRET` (same value). See `.env.example`.
+Function secrets: `GITDEX_BASE_URL`, `GITDEX_PROXY_SECRET`, and `GITDEX_GROWTH_KEY` to turn on `/mcp/grow` (`openssl rand -base64 32`; set once, stored store keys cannot be read with another value). Worker secret: `GITDEX_PROXY_SECRET` (same value). See `.env.example`.
 
 ### One-time setup still done by hand
 

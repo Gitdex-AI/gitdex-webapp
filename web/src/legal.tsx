@@ -53,6 +53,14 @@ export const PrivacyPage: FC<{ ctx: PageCtx }> = ({ ctx }) => (
           send Google your account identifier, email address or display name.
         </li>
         <li><b>API tokens</b> you create are stored only as a one-way hash.</li>
+        <li>
+          <b>Growth tools.</b> If you choose to use them, we store the App Store Connect key you enter on your account
+          page, encrypted, and use it only to make the calls to Apple that you or your AI client ask for, on the apps you
+          connected. For those apps we store daily download, purchase and proceeds numbers read from Apple, the changes
+          made to the listing and prices with what they replaced, the steps written for you, and visit counts of the
+          tracked links you create. None of this is public. Deleting the key or disconnecting an app on your account page
+          removes it.
+        </li>
         <li><b>Notification preferences</b> and the in-app notifications generated for you.</li>
       </ul>
       <p>
