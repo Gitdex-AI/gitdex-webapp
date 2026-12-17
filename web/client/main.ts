@@ -231,8 +231,8 @@ function bindForms(): void {
 
 // ---- copy-a-prompt buttons and the screenshot viewer -----------------------
 
-function bindCopy(): void {
-  document.querySelectorAll<HTMLButtonElement>("button[data-copy]").forEach((button) => {
+function bindCopy(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLButtonElement>("button[data-copy]").forEach((button) => {
     const label = button.textContent ?? "";
     let timer = 0;
     button.addEventListener("click", async () => {
@@ -470,93 +470,34 @@ function section(title: string, ...children: Child[]): HTMLElement {
   return el("section", { class: "account-section" }, el("h2", {}, title), ...children);
 }
 
-function listOrEmpty(items: Node[]): Node {
-  return items.length ? el("ul", { class: "rows compact" }, ...items) : el("p", { class: "empty" }, S.empty);
+function smallButton(text: string, click: (event: Event) => void, look = ""): HTMLButtonElement {
+  return el("button", { class: `button small ${look}`.trim(), type: "button", click }, text);
 }
 
-/**
- * Growth: the account's App Store Connect key and the apps an AI client may work on.
- * The key is typed here and nowhere else; the server never sends it back.
- */
-async function growthSection(): Promise<HTMLElement | null> {
-  const [key, apps] = await Promise.all([api("GET", "/growth/store-key"), api("GET", "/growth/apps")]);
-  if (key.status !== 200 || !key.body?.enabled) return null;
+/** One line of the growth checklist: done or not, what it is, and what can be done about it. */
+function setupRow(done: boolean | null, title: string, detail: Child, ...actions: Child[]): HTMLElement {
+  return el(
+    "li",
+    { class: "setup-row" },
+    done === null
+      ? el("span", { class: "setup-mark" })
+      : el("span", { class: done ? "setup-mark done" : "setup-mark", role: "img", "aria-label": done ? S.setupDone : S.setupTodo }, done ? "✓" : "○"),
+    el("div", { class: "setup-main" }, el("b", {}, title), el("div", { class: "muted" }, detail)),
+    el("div", { class: "setup-actions" }, ...actions),
+  );
+}
 
-  const status = el("p", {});
-  const appList = el("div", {});
-  const saved = el("span", { class: "muted" });
-
-  const renderKey = (state: any) => {
-    const text = state.connected
-      ? el("span", {}, `${S.growthKeyStored} `, el("code", {}, state.key_id), state.sales_reports ? "" : ` · ${S.growthNoVendor}`, " ")
-      : el("span", { class: "muted" }, S.growthKeyNone);
-    status.replaceChildren(
-      text,
-      ...(state.connected
-        ? [el(
-          "button",
-          {
-            class: "button small danger",
-            type: "button",
-            click: async () => {
-              if (!confirm(S.growthKeyDeleteConfirm)) return;
-              const res = await api("DELETE", "/growth/store-key");
-              if (res.status === 200) renderKey({ connected: false });
-            },
-          },
-          S.growthKeyDelete,
-        )]
-        : []),
-    );
-  };
-  const renderApps = (items: any[]) => {
-    appList.replaceChildren(
-      items.length
-        ? el(
-          "ul",
-          { class: "rows compact" },
-          ...items.map((app) => {
-            const m = app.mandate ?? {};
-            const limits = [
-              m.allow_listing ? S.growthMayListing : null,
-              m.allow_price ? `${S.growthMayPrice} ${m.price_min ?? "?"}–${m.price_max ?? "?"} USD` : null,
-              m.autonomy === "auto" ? S.growthAuto : S.growthAsk,
-              app.site ? app.site.url : null,
-            ].filter(Boolean).join(" · ");
-            return el(
-              "li",
-              { class: "row" },
-              el("div", { class: "row-main" }, el("b", {}, app.name), " ", el("span", { class: "muted" }, limits)),
-              el(
-                "button",
-                {
-                  class: "button small",
-                  type: "button",
-                  click: async () => {
-                    if (!confirm(S.growthDisconnectConfirm)) return;
-                    await api("DELETE", `/growth/apps/${app.app_id}`);
-                    renderApps((await api("GET", "/growth/apps")).body?.items ?? []);
-                  },
-                },
-                S.growthDisconnect,
-              ),
-            );
-          }),
-        )
-        : el("p", { class: "empty" }, S.growthNoApps),
-    );
-  };
-  renderKey(key.body);
-  renderApps(apps.body?.items ?? []);
-
+/** The form for the App Store Connect key. The key is typed here and nowhere else; the server never sends it back. */
+function storeKeyForm(onSaved: () => void, onCancel: () => void): HTMLElement {
+  const saved = el("span", { class: "muted", role: "status" });
   const issuer = el("input", { type: "text", required: true, maxlength: "80", autocomplete: "off", spellcheck: "false" });
   const keyId = el("input", { type: "text", required: true, maxlength: "40", autocomplete: "off", spellcheck: "false" });
   const vendor = el("input", { type: "text", maxlength: "20", inputmode: "numeric", autocomplete: "off" });
   const privateKey = el("textarea", { required: true, rows: "6", maxlength: "6000", autocomplete: "off", spellcheck: "false", placeholder: "-----BEGIN PRIVATE KEY-----" });
-  const form = el(
+  return el(
     "form",
     {
-      class: "form",
+      class: "form setup-form",
       submit: async (event: Event) => {
         event.preventDefault();
         saved.textContent = S.working;
@@ -573,150 +514,188 @@ async function growthSection(): Promise<HTMLElement | null> {
         }
         // The key leaves this page as soon as it is stored.
         privateKey.value = "";
-        saved.textContent = S.growthKeySaved;
-        renderKey(res.body);
+        onSaved();
       },
     },
+    el("p", { class: "warn" }, S.growthWarn),
+    el("details", { class: "more" }, el("summary", {}, S.growthKeyWhere), el("p", { class: "muted" }, S.growthKeyHelp)),
     el("label", { class: "field" }, el("span", {}, S.growthIssuer), issuer),
     el("label", { class: "field" }, el("span", {}, S.growthKeyId), keyId),
     el("label", { class: "field" }, el("span", {}, S.growthVendor), vendor),
     el("label", { class: "field" }, el("span", {}, S.growthPrivateKey), privateKey),
-    el("p", { class: "dialog-actions start" }, el("button", { class: "button small", type: "submit" }, S.growthKeySave), saved),
-  );
-
-  // Google (read-only): search and visitor statistics of the owner's own site.
-  const google = await api("GET", "/growth/google");
-  const googleBox = el("div", {});
-  if (google.status === 200 && google.body?.enabled) {
-    const outcome = new URLSearchParams(location.search).get("google");
-    const message = outcome === "linked" ? S.growthGoogleLinked : outcome === "failed" ? S.growthGoogleFailed : outcome === "cancelled" ? S.growthGoogleCancelled : "";
-    const state = google.body;
-    const scopes = [state.search_console ? "Search Console" : null, state.analytics ? "Analytics" : null].filter(Boolean).join(" + ");
-    googleBox.append(
-      el("h3", {}, S.growthGoogle),
-      el("p", { class: "muted" }, S.growthGoogleIntro),
-      message ? el("p", { class: outcome === "linked" ? "muted" : "warn" }, message) : "",
-      el(
-        "p",
-        {},
-        state.connected ? el("span", {}, `${S.growthGoogleOn} ${scopes} `) : el("span", { class: "muted" }, `${S.growthGoogleOff} `),
-        el(
-          "button",
-          {
-            class: "button small",
-            type: "button",
-            click: async () => {
-              const res = await api("POST", "/growth/google/start", {});
-              // Only ever leave for Google's own consent screen.
-              if (res.status === 200 && String(res.body?.url).startsWith("https://accounts.google.com/")) location.href = res.body.url;
-            },
-          },
-          state.connected ? S.growthGoogleAgain : S.growthGoogleConnect,
-        ),
-        " ",
-        state.connected
-          ? el(
-            "button",
-            {
-              class: "button small danger",
-              type: "button",
-              click: async () => {
-                if (!confirm(S.growthGoogleRemoveConfirm)) return;
-                const res = await api("DELETE", "/growth/google");
-                if (res.status === 200) location.href = "/account";
-              },
-            },
-            S.growthGoogleRemove,
-          )
-          : "",
-      ),
-    );
-  }
-
-  return section(
-    S.growth,
-    el("p", { class: "muted" }, S.growthIntro),
-    el("pre", { class: "code" }, el("code", {}, `${location.origin}/mcp/grow`)),
-    el("p", { class: "warn" }, S.growthWarn),
-    status,
-    el("details", {}, el("summary", {}, S.growthKeyForm), el("p", { class: "muted" }, S.growthKeyHelp), form),
-    el("h3", {}, S.growthApps),
-    el("p", { class: "muted" }, S.growthAppsIntro),
-    appList,
-    googleBox,
+    el("div", { class: "dialog-actions start" }, el("button", { class: "button primary small", type: "submit" }, S.growthKeySave), smallButton(S.cancel, onCancel), saved),
   );
 }
 
-async function initAccount(root: HTMLElement): Promise<void> {
-  if (!session) return goToLogin();
-  root.replaceChildren(el("p", { class: "muted" }, S.working));
-  const [me, activity, notifications, tokens] = await Promise.all([
-    api("GET", "/me"),
-    api("GET", "/me/activity?limit=50"),
-    api("GET", "/me/notifications?limit=30"),
-    api("GET", "/me/tokens"),
-  ]);
-  if (me.status !== 200) {
-    root.replaceChildren(el("p", { class: "form-error" }, me.body?.error?.message ?? S.error));
+/** Growth: what is set up, what is missing, and the apps an AI client may work on. Loaded when the tab is opened. */
+async function renderGrowth(panel: HTMLElement, notice?: { text: string; ok: boolean }): Promise<void> {
+  const [key, apps, google] = await Promise.all([api("GET", "/growth/store-key"), api("GET", "/growth/apps"), api("GET", "/growth/google")]);
+  if (key.status !== 200 || apps.status !== 200) {
+    panel.replaceChildren(el("p", { class: "form-error" }, key.body?.error?.message ?? apps.body?.error?.message ?? S.error));
     return;
   }
-  const user = me.body.user;
-  const prefs = user.notification_preferences ?? {};
+  const failed = (res: { body: any }) => void renderGrowth(panel, { text: res.body?.error?.message ?? S.error, ok: false });
 
-  const name = el("input", { type: "text", name: "display_name", value: user.display_name, minlength: "2", maxlength: "60", required: true });
-  const inApp = el("input", { type: "checkbox", checked: prefs.in_app !== false });
-  const email = el("input", { type: "checkbox", checked: prefs.email === true });
-  const saved = el("span", { class: "muted" });
-  const profile = el(
-    "form",
-    {
-      class: "form",
-      submit: async (event: Event) => {
-        event.preventDefault();
-        const res = await api("PATCH", "/me", {
-          display_name: name.value.trim(),
-          notification_preferences: { in_app: inApp.checked, email: email.checked },
-        });
-        saved.textContent = res.status === 200 ? S.saved : (res.body?.error?.message ?? S.error);
-      },
-    },
-    el("label", { class: "field" }, el("span", {}, S.displayName), name),
-    el("label", { class: "radio" }, inApp, ` ${S.notifInApp}`),
-    el("label", { class: "radio" }, email, ` ${S.notifEmail}`),
-    el("div", { class: "dialog-actions start" }, el("button", { class: "button primary", type: "submit" }, S.save), saved),
+  const formBox = el("div", {});
+  const openForm = () => {
+    formBox.replaceChildren(storeKeyForm(() => void renderGrowth(panel, { text: S.growthKeySaved, ok: true }), () => formBox.replaceChildren()));
+    formBox.querySelector("input")?.focus();
+  };
+  const hasKey = Boolean(key.body.connected);
+  const keyRow = setupRow(
+    hasKey,
+    S.growthKeyTitle,
+    hasKey ? el("span", {}, el("code", {}, key.body.key_id), key.body.sales_reports ? "" : ` · ${S.growthNoVendor}`) : S.growthKeyNone,
+    smallButton(hasKey ? S.growthKeyReplace : S.growthKeyAdd, openForm, hasKey ? "" : "primary"),
+    hasKey &&
+      smallButton(S.growthKeyDelete, async () => {
+        if (!confirm(S.growthKeyDeleteConfirm)) return;
+        const res = await api("DELETE", "/growth/store-key");
+        if (res.status === 200) void renderGrowth(panel);
+        else failed(res);
+      }, "quiet"),
   );
 
+  // Google (read-only): search and visitor statistics of the owner's own site.
+  let googleRow: HTMLElement | null = null;
+  if (google.status === 200 && google.body?.enabled) {
+    const linked = Boolean(google.body.connected);
+    const scopes = [google.body.search_console ? "Search Console" : null, google.body.analytics ? "Analytics" : null].filter(Boolean).join(" + ");
+    googleRow = setupRow(
+      linked,
+      S.growthGoogleTitle,
+      linked ? scopes : S.growthGoogleShort,
+      smallButton(linked ? S.growthGoogleAgain : S.growthGoogleConnect, async () => {
+        const res = await api("POST", "/growth/google/start", {});
+        // Only ever leave for Google's own consent screen.
+        if (res.status === 200 && String(res.body?.url).startsWith("https://accounts.google.com/")) location.href = res.body.url;
+        else failed(res);
+      }, linked || !hasKey ? "" : "primary"),
+      linked &&
+        smallButton(S.growthGoogleRemove, async () => {
+          if (!confirm(S.growthGoogleRemoveConfirm)) return;
+          const res = await api("DELETE", "/growth/google");
+          if (res.status === 200) void renderGrowth(panel);
+          else failed(res);
+        }, "quiet"),
+    );
+  }
+
+  const items: any[] = apps.body?.items ?? [];
+  const address = `${location.origin}/mcp/grow`;
+  const cards = items.map((app) => {
+    const m = app.mandate ?? {};
+    const limits = [
+      m.allow_listing ? S.growthMayListing : null,
+      m.allow_price ? `${S.growthMayPrice} ${m.price_min ?? "?"}–${m.price_max ?? "?"} USD` : null,
+      m.autonomy === "auto" ? S.growthAuto : S.growthAsk,
+    ].filter(Boolean) as string[];
+    return el(
+      "li",
+      { class: "app-card" },
+      el(
+        "div",
+        { class: "app-card-head" },
+        el("b", {}, app.name),
+        smallButton(S.growthDisconnect, async () => {
+          if (!confirm(S.growthDisconnectConfirm)) return;
+          const res = await api("DELETE", `/growth/apps/${app.app_id}`);
+          if (res.status === 200) void renderGrowth(panel);
+          else failed(res);
+        }, "quiet"),
+      ),
+      el("div", { class: "tags" }, ...limits.map((text) => el("span", { class: "tag" }, text))),
+      el("p", { class: "muted" }, app.site ? `${S.growthSite} ${app.site.url}` : S.growthNoSite),
+    );
+  });
+
+  panel.replaceChildren(
+    ...([
+      notice ? el("p", { class: notice.ok ? "notice" : "form-error", role: "status" }, notice.text) : null,
+      el("p", { class: "muted" }, S.growthShort),
+      el(
+        "ul",
+        { class: "setup" },
+        keyRow,
+        googleRow,
+        setupRow(items.length > 0, S.growthApps, items.length ? String(items.length) : S.growthNoApps),
+        setupRow(null, S.growthAddress, el("code", {}, address), el("button", { class: "button small", type: "button", "data-copy": address }, S.copy)),
+      ),
+      formBox,
+      items.length ? el("h2", {}, S.growthApps) : null,
+      items.length ? el("ul", { class: "app-cards" }, ...cards) : null,
+      el(
+        "details",
+        { class: "more" },
+        el("summary", {}, S.learnMore),
+        el("p", { class: "muted" }, S.growthIntro),
+        el("p", { class: "muted" }, S.growthAppsIntro),
+        googleRow ? el("p", { class: "muted" }, S.growthGoogleIntro) : null,
+      ),
+    ].filter(Boolean) as Node[]),
+  );
+  bindCopy(panel);
+}
+
+/** Activity: notifications, then the account's own records one kind at a time. */
+function activityPanel(activity: any, notifications: any[]): HTMLElement {
+  const FIRST = 5;
   const row = (path: string, title: string, meta: string) =>
     el("li", { class: "row" }, el("div", { class: "row-main" }, link(path, title)), el("div", { class: "row-side" }, el("span", { class: "muted" }, meta)));
-  const a = activity.body ?? {};
-  const requests = (a.requests ?? []).map((r: any) =>
-    row(`/requests/${r.id}`, r.title, r.proposals_awaiting_verdict ? `${r.status} · ${r.proposals_awaiting_verdict} ${S.awaiting}` : r.status));
-  const software = (a.software ?? []).map((s: any) => row(`/software/${s.slug}`, s.name, s.review_status));
-  const proposals = (a.proposals ?? []).map((p: any) => row(`/solutions/${p.id}`, `${p.software.name} → ${p.request.title}`, p.status));
-  const subscriptions = (a.subscriptions ?? []).map((i: any) => row(`/requests/${i.request.id}`, i.request.title, i.request.status));
+  const state = (prefix: string, value: string) => S[`${prefix}_${value}`] ?? humanize(value);
 
-  const notes = (notifications.body?.items ?? []).map((n: any) =>
+  const notes = notifications.map((n: any) =>
     el(
       "li",
       { class: n.read_at ? "row" : "row unread" },
       el("div", { class: "row-main" }, n.proposal_id ? link(`/solutions/${n.proposal_id}`, n.message) : n.request_id ? link(`/requests/${n.request_id}`, n.message) : n.message),
       el("div", { class: "row-side" }, el("span", { class: "muted" }, String(n.created_at).slice(0, 10))),
     ));
-  const markRead = el(
-    "button",
-    {
-      class: "button small",
-      type: "button",
-      click: async () => {
-        await api("POST", "/me/notifications/read", {});
-        location.reload();
-      },
-    },
-    S.markRead,
-  );
+  const noteList = el("ul", { class: "rows compact" }, ...notes.slice(0, FIRST));
+  const more = smallButton(S.showMore, () => {
+    noteList.append(...notes.slice(FIRST));
+    more.remove();
+  });
+  const markRead = smallButton(S.markRead, async () => {
+    await api("POST", "/me/notifications/read", {});
+    location.reload();
+  });
 
+  // Requests that wait for this person's verdict come first.
+  const waiting = (r: any) => Number(r.proposals_awaiting_verdict) || 0;
+  const requests = [...(activity.requests ?? [])].sort((a: any, b: any) => Number(waiting(b) > 0) - Number(waiting(a) > 0));
+  const kinds: { label: string; rows: HTMLElement[] }[] = [
+    { label: S.myRequests, rows: requests.map((r: any) => row(`/requests/${r.id}`, r.title, waiting(r) ? `${waiting(r)} ${S.awaiting}` : state("status", r.status))) },
+    { label: S.myProposals, rows: (activity.proposals ?? []).map((p: any) => row(`/solutions/${p.id}`, `${p.software.name} → ${p.request.title}`, state("proposal", p.status))) },
+    { label: S.mySoftware, rows: (activity.software ?? []).map((s: any) => row(`/software/${s.slug}`, s.name, state("review", s.review_status))) },
+    { label: S.mySubscriptions, rows: (activity.subscriptions ?? []).map((i: any) => row(`/requests/${i.request.id}`, i.request.title, state("status", i.request.status))) },
+  ];
+  const list = el("div", {});
+  const chips = kinds.map((kind) => el("button", { class: "chip", type: "button", click: () => choose(kind) }, `${kind.label} ${kind.rows.length}`));
+  const choose = (chosen: (typeof kinds)[number]) => {
+    chips.forEach((chip, i) => chip.setAttribute("aria-pressed", String(kinds[i] === chosen)));
+    list.replaceChildren(chosen.rows.length ? el("ul", { class: "rows compact" }, ...chosen.rows) : el("p", { class: "empty" }, S.empty));
+  };
+  choose(kinds.find((kind) => kind.rows.length) ?? kinds[0]);
+
+  return el(
+    "div",
+    {},
+    el(
+      "section",
+      { class: "account-section" },
+      el("div", { class: "account-head" }, el("h2", {}, S.notifications), notifications.some((n: any) => !n.read_at) && markRead),
+      notes.length ? noteList : el("p", { class: "muted" }, S.empty),
+      notes.length > FIRST && el("p", {}, more),
+    ),
+    section(S.myRecords, el("div", { class: "chip-row account-chips" }, ...chips), list),
+  );
+}
+
+function tokensPanel(tokens: any[]): HTMLElement {
   const tokenList = el("ul", { class: "rows compact" });
   const renderTokens = (items: any[]) => {
+    tokenList.hidden = !items.length;
     tokenList.replaceChildren(
       ...items.map((token) =>
         el(
@@ -726,26 +705,18 @@ async function initAccount(root: HTMLElement): Promise<void> {
           el(
             "div",
             { class: "row-side" },
-            el(
-              "button",
-              {
-                class: "button small",
-                type: "button",
-                click: async () => {
-                  await api("DELETE", `/me/tokens/${token.id}`);
-                  const fresh = await api("GET", "/me/tokens");
-                  renderTokens(fresh.body?.items ?? []);
-                },
-              },
-              S.revoke,
-            ),
+            smallButton(S.revoke, async () => {
+              await api("DELETE", `/me/tokens/${token.id}`);
+              const fresh = await api("GET", "/me/tokens");
+              renderTokens(fresh.body?.items ?? []);
+            }),
           ),
         )
       ),
     );
   };
-  renderTokens(tokens.body?.items ?? []);
-  const tokenName = el("input", { type: "text", placeholder: S.tokenName, maxlength: "60", required: true });
+  renderTokens(tokens);
+  const tokenName = el("input", { type: "text", placeholder: S.tokenName, "aria-label": S.tokenName, maxlength: "60", required: true });
   const tokenOut = el("div", {});
   const tokenForm = el(
     "form",
@@ -767,23 +738,36 @@ async function initAccount(root: HTMLElement): Promise<void> {
     tokenName,
     el("button", { class: "button", type: "submit" }, S.createToken),
   );
+  return section(S.tokens, el("p", { class: "muted" }, S.tokensIntro), tokenList, tokenForm, tokenOut);
+}
 
-  const signOut = el(
-    "button",
+function settingsPanel(user: any): HTMLElement {
+  const prefs = user.notification_preferences ?? {};
+  const name = el("input", { type: "text", name: "display_name", value: user.display_name, minlength: "2", maxlength: "60", required: true });
+  const inApp = el("input", { type: "checkbox", checked: prefs.in_app !== false });
+  const email = el("input", { type: "checkbox", checked: prefs.email === true });
+  const saved = el("span", { class: "muted", role: "status" });
+  const profile = el(
+    "form",
     {
-      class: "button small",
-      type: "button",
-      click: async () => {
-        await supabase.auth.signOut();
-        location.href = "/";
+      class: "form",
+      submit: async (event: Event) => {
+        event.preventDefault();
+        const res = await api("PATCH", "/me", {
+          display_name: name.value.trim(),
+          notification_preferences: { in_app: inApp.checked, email: email.checked },
+        });
+        saved.textContent = res.status === 200 ? S.saved : (res.body?.error?.message ?? S.error);
       },
     },
-    S.signOut,
+    el("label", { class: "field" }, el("span", {}, S.displayName), name),
+    el("div", {}, el("label", { class: "radio" }, inApp, ` ${S.notifInApp}`), el("label", { class: "radio" }, email, ` ${S.notifEmail}`)),
+    el("div", { class: "dialog-actions start" }, el("button", { class: "button primary", type: "submit" }, S.save), saved),
   );
 
   // Optional password, so the account can sign in without an email link.
   const newPassword = el("input", { type: "password", name: "new_password", required: true, minlength: "8", maxlength: "72", autocomplete: "new-password" });
-  const passwordSaved = el("span", { class: "muted" });
+  const passwordSaved = el("span", { class: "muted", role: "status" });
   const passwordForm = el(
     "form",
     {
@@ -800,20 +784,75 @@ async function initAccount(root: HTMLElement): Promise<void> {
     el("p", { class: "dialog-actions start" }, el("button", { class: "button small", type: "submit" }, S.passwordSet), passwordSaved),
   );
 
-  const growth = await growthSection();
-
-  root.replaceChildren(
-    section(S.account, profile),
-    section(S.notifications, notes.length ? markRead : null, listOrEmpty(notes)),
-    section(S.myRequests, listOrEmpty(requests)),
-    section(S.myProposals, listOrEmpty(proposals)),
-    section(S.mySoftware, listOrEmpty(software)),
-    section(S.mySubscriptions, listOrEmpty(subscriptions)),
+  const signOut = smallButton(S.signOut, async () => {
+    await supabase.auth.signOut();
+    location.href = "/";
+  });
+  return el(
+    "div",
+    {},
+    section(S.profile, profile),
     section(S.passwordSection, el("p", { class: "muted" }, S.passwordIntro), passwordForm),
-    section(S.tokens, el("p", { class: "muted" }, S.tokensIntro), tokenList, tokenForm, tokenOut),
-    ...(growth ? [growth] : []),
-    el("p", { class: "dialog-actions start" }, signOut, user.is_admin ? link("/admin", S.adminLink) : null),
+    el("p", { class: "dialog-actions start account-end" }, signOut, user.is_admin ? link("/admin", S.adminLink) : null),
   );
+}
+
+async function initAccount(root: HTMLElement): Promise<void> {
+  if (!session) return goToLogin();
+  root.replaceChildren(el("p", { class: "muted" }, S.working));
+  const [me, activity, notifications, tokens, storeKey] = await Promise.all([
+    api("GET", "/me"),
+    api("GET", "/me/activity?limit=50"),
+    api("GET", "/me/notifications?limit=30"),
+    api("GET", "/me/tokens"),
+    api("GET", "/growth/store-key"),
+  ]);
+  if (me.status !== 200) {
+    root.replaceChildren(el("p", { class: "form-error" }, me.body?.error?.message ?? S.error));
+    return;
+  }
+
+  // Coming back from Google's consent screen: open the growth tab, say how it went once, and
+  // drop the parameter so that a reload does not say it again.
+  const outcome = new URLSearchParams(location.search).get("google");
+  let notice: { text: string; ok: boolean } | undefined;
+  if (outcome) {
+    const text = outcome === "linked" ? S.growthGoogleLinked : outcome === "cancelled" ? S.growthGoogleCancelled : S.growthGoogleFailed;
+    notice = { text, ok: outcome !== "failed" };
+    history.replaceState(null, "", "/account#growth");
+  }
+
+  const notes: any[] = notifications.body?.items ?? [];
+  const unread = notes.filter((n) => !n.read_at).length;
+  const growth = el("div", {}, el("p", { class: "muted" }, S.working));
+  const tabs: { id: string; label: string; count?: number; panel: HTMLElement; open?: () => void }[] = [
+    { id: "activity", label: S.tabActivity, count: unread, panel: activityPanel(activity.body ?? {}, notes) },
+    // Not offered on a deployment without the growth endpoint.
+    ...(storeKey.status === 200 && storeKey.body?.enabled
+      ? [{ id: "growth", label: S.tabGrowth, panel: growth, open: () => void renderGrowth(growth, notice) }]
+      : []),
+    { id: "tokens", label: S.tabTokens, panel: tokensPanel(tokens.body?.items ?? []) },
+    { id: "settings", label: S.tabSettings, panel: settingsPanel(me.body.user) },
+  ];
+  const links = tabs.map((tab) => el("a", { href: `#${tab.id}` }, tab.label, tab.count ? el("span", { class: "tab-count" }, String(tab.count)) : null));
+  const opened = new Set<string>();
+  const select = () => {
+    const current = tabs.find((tab) => `#${tab.id}` === location.hash) ?? tabs[0];
+    tabs.forEach((tab, i) => {
+      tab.panel.hidden = tab !== current;
+      if (tab === current) {
+        links[i].setAttribute("aria-current", "page");
+        links[i].scrollIntoView({ block: "nearest", inline: "nearest" });
+      } else links[i].removeAttribute("aria-current");
+    });
+    if (!opened.has(current.id)) {
+      opened.add(current.id);
+      current.open?.();
+    }
+  };
+  root.replaceChildren(el("nav", { class: "tabs", "aria-label": S.account }, ...links), ...tabs.map((tab) => tab.panel));
+  window.addEventListener("hashchange", select);
+  select();
 }
 
 // ---- moderation -----------------------------------------------------------

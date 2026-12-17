@@ -395,7 +395,7 @@ app.get("/privacy", (c) => c.html(<PrivacyPage ctx={pageCtx(c)} />));
 app.get("/terms", (c) => c.html(<TermsPage ctx={pageCtx(c)} />));
 app.get("/account", (c) => {
   const ctx = pageCtx(c);
-  return c.html(<ShellPage ctx={ctx} title={ctx.t("accountTitle")} root="account-root" />);
+  return c.html(<ShellPage ctx={ctx} title={ctx.t("accountTitle")} root="account-root" wide />);
 });
 app.get("/admin", (c) => {
   const ctx = pageCtx(c);
