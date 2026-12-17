@@ -795,7 +795,8 @@ function settingsPanel(user: any): HTMLElement {
   );
 
   const signOut = smallButton(S.signOut, async () => {
-    await supabase.auth.signOut();
+    // The default scope is global: it would also revoke every connected AI client.
+    await supabase.auth.signOut({ scope: "local" });
     location.href = "/";
   });
   return el(
