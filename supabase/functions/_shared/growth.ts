@@ -29,6 +29,9 @@ const LISTING_FIELDS = Object.keys(LISTING_LIMITS) as ListingField[];
 const OUTCOMES = ["better", "worse", "no_change", "unclear"] as const;
 /** A run less often than this and the schedule is treated as not running. */
 const STALE_RUN_DAYS = 3;
+/** Who a step waits for: the owner, or the owner's client that works in the app's code and website. */
+const ASSIGNEES = ["owner", "code"] as const;
+const OPEN_TASKS_PER_ASSIGNEE = 10;
 
 export interface Mandate {
   /** "ask": the client shows every change first. "auto": changes inside the mandate need no question. */
@@ -749,7 +752,9 @@ export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: Write
     status: "applied",
     measureDays,
   });
-  return { change_id: changeId, status: "applied", subscription_id: resolved.subscription.id, price: price!.toFixed(2), starts: startDate ?? "now", measure_after_days: measureDays };
+  return { change_id: changeId, status: "applied", subscription_id: resolved.subscription.id, price: price!.toFixed(2), starts: startDate ?? "now", measure_after_days: measureDays,
+    elsewhere: "The app's website and other texts may still state the old price. GitDex does not check them: have them checked with growth_create_task (assignee code).",
+  };
 }
 
 interface ChangeRow {
@@ -777,6 +782,9 @@ export async function rollbackChange(ctx: Ctx, input: unknown, opts: WriteOption
   if (change.kind === "rollback") throw new GitdexError("INVALID_STATE", "This entry is itself an undo. Make a new change instead.");
   if (change.kind === "page") {
     throw new GitdexError("INVALID_STATE", "A change to the owner's own site was made outside GitDex and is undone there (for example by reverting it in the site's repository). Record the revert with growth_record_page_change.");
+  }
+  if (change.kind === "release") {
+    throw new GitdexError("INVALID_STATE", "A release of the app was made outside GitDex and cannot be undone here. Ship a new version and record it with growth_record_release.");
   }
   if (change.status === "rolled_back") throw new GitdexError("INVALID_STATE", "This change was already undone.");
   const app = await loadApp(ctx, actor, change.app_id);
@@ -923,15 +931,72 @@ export async function hitLink(ctx: Ctx, input: unknown) {
   return { target_url: String(link[0].target_url) };
 }
 
-// ---- steps for the owner ---------------------------------------------------
+// ---- releases --------------------------------------------------------------
+
+/** A release is made outside GitDex. Recording it tells growth work what else changed when numbers move. */
+export async function recordRelease(ctx: Ctx, input: unknown) {
+  const actor = requireActor(ctx);
+  const v = new Validator(input);
+  const appId = v.str("app_id", { required: true, max: 80 });
+  const version = v.str("version", { required: true, max: 40 });
+  const summary = v.str("summary", { required: true, min: 10, max: 240 });
+  const reason = v.str("reason", { max: 300 });
+  const releasedOn = v.str("released_on", { max: 10 }) ?? isoDay(today(ctx));
+  const measureDays = v.int("measure_after_days", { min: 1, max: 60, fallback: 14 });
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(releasedOn) ? new Date(`${releasedOn}T00:00:00Z`) : null;
+  if (!parsed || Number.isNaN(parsed.getTime()) || isoDay(parsed) !== releasedOn) v.fail("released_on", "must be a date as YYYY-MM-DD");
+  else if (releasedOn > isoDay(today(ctx))) v.fail("released_on", "must not be in the future: record a release once users can get it");
+  v.done();
+  const app = await loadApp(ctx, actor, appId!);
+  const known = await one<{ id: string }>(
+    ctx.db,
+    `select c.id from growth_changes c where c.app_id = $1::text and c.kind = 'release' and c.after->>'version' = $2::text`,
+    [app.id, version],
+  );
+  if (known) throw new GitdexError("CONFLICT", `Version ${version} is already recorded for this app.`, { change_id: known.id });
+
+  // What the store shows now. Reported, not enforced: the store may be unreachable, or a later version may be out already.
+  let live: string | null = null;
+  try {
+    const store = await storeFor(ctx, actor);
+    const info = await store.getApp(app.store_app_id);
+    live = (await store.getListing(app.store_app_id, info.primary_locale)).live_version;
+  } catch {
+    live = null;
+  }
+
+  const changeId = await recordChange(ctx, app, {
+    kind: "release",
+    summary: `Release ${version}: ${summary}`,
+    reason,
+    before: {},
+    after: { version, released_on: releasedOn, live_version_when_recorded: live },
+    status: "applied",
+    measureDays,
+  });
+  return {
+    change_id: changeId,
+    status: "applied",
+    version,
+    released_on: releasedOn,
+    measure_after_days: measureDays,
+    store_live_version: live ?? "not checked (the store could not be read)",
+    ...(live !== null && live !== version
+      ? { warning: `The store shows ${live} as the live version, not ${version}. If ${version} is still in review, tell the owner that this entry was made too early.` }
+      : {}),
+  };
+}
+
+// ---- steps for the owner and for the client that works in the code ---------
 
 const TASK_COLUMNS =
-  `t.id as task_id, t.app_id, t.title, t.channel, t.instructions, t.content, t.due_at, t.status, t.proof_url, t.outcome, t.completed_at, t.created_at`;
+  `t.id as task_id, t.app_id, t.assignee, t.title, t.channel, t.instructions, t.content, t.due_at, t.status, t.proof_url, t.outcome, t.completed_at, t.created_at`;
 
 export async function createTask(ctx: Ctx, input: unknown) {
   const actor = requireActor(ctx);
   const v = new Validator(input);
   const appId = v.str("app_id", { required: true, max: 80 });
+  const assignee = v.oneOf("assignee", ASSIGNEES) ?? "owner";
   const title = v.str("title", { required: true, min: 5, max: 140 });
   const channel = v.str("channel", { max: 60 });
   const instructions = v.str("instructions", { required: true, min: 20, max: 3000 });
@@ -940,28 +1005,54 @@ export async function createTask(ctx: Ctx, input: unknown) {
   const withLink = v.bool("with_tracked_link") ?? false;
   v.done();
   const app = await loadApp(ctx, actor, appId!);
-  const open = await ctx.db.query(`select count(*)::int as n from growth_tasks where app_id = $1::text and status = 'open'`, [app.id]);
-  if (Number(open[0].n) >= 10) {
-    throw new GitdexError("CONFLICT", "This app already has 10 open steps waiting for the owner. Do not add more until some are done or skipped.");
+  const open = await ctx.db.query(`select count(*)::int as n from growth_tasks where app_id = $1::text and status = 'open' and assignee = $2::text`, [app.id, assignee]);
+  if (Number(open[0].n) >= OPEN_TASKS_PER_ASSIGNEE) {
+    throw new GitdexError(
+      "CONFLICT",
+      `This app already has ${OPEN_TASKS_PER_ASSIGNEE} open steps waiting for ${assignee === "code" ? "the client that works in the code" : "the owner"}. Do not add more until some are done or skipped.`,
+    );
   }
   const link = withLink ? await insertLink(ctx, app, `${channel ?? "task"}: ${title}`.slice(0, 80)) : null;
   const inserted = await ctx.db.query(
-    `insert into growth_tasks (app_id, user_id, title, channel, instructions, content, link_id, due_at)
-     values ($1::text, $2::uuid, $3::text, $4::text, $5::text, $6::text, $7::text, now() + ($8::int || ' days')::interval)
+    `insert into growth_tasks (app_id, user_id, title, channel, instructions, content, link_id, due_at, assignee)
+     values ($1::text, $2::uuid, $3::text, $4::text, $5::text, $6::text, $7::text, now() + ($8::int || ' days')::interval, $9::text)
      returning id`,
-    [app.id, actor.id, title, channel, instructions, content, link?.link_id ?? null, dueDays],
+    [app.id, actor.id, title, channel, instructions, content, link?.link_id ?? null, dueDays, assignee],
   );
   const taskId = String(inserted[0].id);
   await notify(ctx.db, [actor.id], "growth_task", null, null, `${app.name}: ${title}`);
-  await audit(ctx, "growth.task.created", "growth_app", app.id, `Step for the owner: ${title}`);
+  await audit(ctx, "growth.task.created", "growth_app", app.id, `Step for the ${assignee === "code" ? "code" : "owner"}: ${title}`);
   return {
     task_id: taskId,
     status: "open",
+    assignee,
     due_in_days: dueDays,
     ...(link ? { tracked_link: link.url, link_note: "Put this link, not the plain store link, in the text the owner posts." } : {}),
-    next:
-      "Now tell the owner: send them the title, the steps and the exact text (by email if you can send email on their behalf, otherwise in this conversation). GitDex sends no email.",
+    next: assignee === "code"
+      ? "GitDex does not start the other client. Tell the owner a code step is waiting, so they can open the client that works in the app's code and say: do the open growth tasks."
+      : "Now tell the owner: send them the title, the steps and the exact text (by email if you can send email on their behalf, otherwise in this conversation). GitDex sends no email.",
   };
+}
+
+/** Reads steps without counting as a growth run, so the client that works in the code can look as often as it likes. */
+export async function listTasks(ctx: Ctx, input: unknown) {
+  const actor = requireActor(ctx);
+  const v = new Validator(input);
+  const appId = v.str("app_id", { required: true, max: 80 });
+  const assignee = v.oneOf("assignee", ASSIGNEES);
+  const status = v.oneOf("status", ["open", "done", "skipped"] as const) ?? "open";
+  const page = pageOf(v);
+  v.done();
+  const app = await loadApp(ctx, actor, appId!);
+  const where = `t.app_id = $1::text and t.status = $2::text and ($3::text is null or t.assignee = $3::text)`;
+  const total = await ctx.db.query(`select count(*)::int as n from growth_tasks t where ${where}`, [app.id, status, assignee]);
+  const items = await rows(
+    ctx.db,
+    `select ${TASK_COLUMNS}, (t.status = 'open' and t.due_at < now()) as overdue from growth_tasks t
+     where ${where} order by t.created_at, t.id limit $4::int offset $5::int`,
+    [app.id, status, assignee, page.limit, page.offset],
+  );
+  return paged(items, Number(total[0].n), page);
 }
 
 export async function completeTask(ctx: Ctx, input: unknown) {
@@ -1022,10 +1113,10 @@ export async function getDue(ctx: Ctx, input: unknown) {
      order by c.measure_after limit 20`,
     [app.id],
   );
-  const tasks = await rows(
+  const tasks = await rows<{ assignee: string }>(
     ctx.db,
     `select ${TASK_COLUMNS}, (t.due_at < now()) as overdue from growth_tasks t
-     where t.app_id = $1::text and t.status = 'open' order by t.created_at limit 20`,
+     where t.app_id = $1::text and t.status = 'open' order by t.created_at limit 40`,
     [app.id],
   );
   const playbook = await rows(
@@ -1061,7 +1152,8 @@ export async function getDue(ctx: Ctx, input: unknown) {
       : { linked: false, note: "No website is linked. If the app has one, growth_list_sites and growth_connect_site add search and visitor numbers to the picture." },
     measure_now: dueChanges,
     waiting_for_measurement: waiting,
-    owner_steps_open: tasks,
+    owner_steps_open: tasks.filter((task) => task.assignee === "owner"),
+    code_tasks_open: tasks.filter((task) => task.assignee === "code"),
     playbook: {
       note: playbook.length
         ? "Suggestions from the operator for this stage. They are options, not orders: pick what the app's own numbers support."

@@ -460,6 +460,84 @@ describe("growth endpoint", () => {
     assert.equal((await grow("growth_get_due", { app_id: appId })).data.owner_steps_open.length, 0);
   });
 
+  test("a code step goes to the client that works in the code, which can read it without counting as a run", async () => {
+    const step = {
+      app_id: appId,
+      assignee: "code",
+      title: "Update the price on the landing page",
+      channel: "website",
+      instructions: "The monthly price is now 4.99. Change it in the pricing section and the FAQ. Done when no page says 2.99.",
+    };
+    const key = newKey();
+    const made = await grow("growth_create_task", { ...step, idempotency_key: key });
+    assert.equal(made.data.assignee, "code");
+    assert.match(made.data.next, /does not start the other client/);
+    assert.equal((await grow("growth_create_task", { ...step, idempotency_key: key })).data.task_id, made.data.task_id);
+    const owner = await grow("growth_create_task", { app_id: appId, title: "Sign the new agreement", instructions: "Open App Store Connect, Business, and accept it.", idempotency_key: newKey() });
+    assert.equal(owner.data.assignee, "owner");
+    const wrong = await grow("growth_create_task", { ...step, assignee: "robot", idempotency_key: newKey() });
+    assert.equal(wrong.data.error.code, "VALIDATION_FAILED");
+
+    const lastRun = async () => String((await h.db.query(`select last_run_at::text as at from growth_apps where id = $1`, [appId]))[0].at);
+    const before = await lastRun();
+    const code = await grow("growth_list_tasks", { app_id: appId, assignee: "code" });
+    assert.deepEqual(code.data.items.map((t: any) => t.task_id), [made.data.task_id]);
+    assert.equal((await grow("growth_list_tasks", { app_id: appId })).data.total, 2);
+    assert.equal(await lastRun(), before);
+    assert.equal((await grow("growth_list_tasks", { app_id: appId }, "bob-oauth")).data.error.code, "NOT_FOUND");
+    assert.equal((await h.api("GET", `/growth/apps/${appId}/tasks`)).status, 401);
+
+    const due = await grow("growth_get_due", { app_id: appId });
+    assert.deepEqual(due.data.code_tasks_open.map((t: any) => t.task_id), [made.data.task_id]);
+    assert.deepEqual(due.data.owner_steps_open.map((t: any) => t.task_id), [owner.data.task_id]);
+
+    // The limit is per side: a full code list does not stop a step for the owner.
+    for (let i = 2; i <= 10; i++) assert.equal((await grow("growth_create_task", { ...step, title: `Code step ${i}`, idempotency_key: newKey() })).isError, false);
+    assert.equal((await grow("growth_create_task", { ...step, idempotency_key: newKey() })).data.error.code, "CONFLICT");
+    assert.equal((await grow("growth_create_task", { app_id: appId, title: "Upload the build", instructions: "Upload it from Xcode, then submit.", idempotency_key: newKey() })).isError, false);
+
+    await grow("growth_complete_task", { task_id: made.data.task_id, status: "done", outcome: "Live on the landing page.", idempotency_key: newKey() });
+    const done = await grow("growth_list_tasks", { app_id: appId, assignee: "code", status: "done" });
+    assert.equal(done.data.items[0].outcome, "Live on the landing page.");
+  });
+
+  test("a release is recorded once, compared with the store, measured, and not undone here", async () => {
+    const base = { app_id: appId, summary: "Simplified Chinese and a yearly free trial." };
+    const key = newKey();
+    const early = await grow("growth_record_release", { ...base, version: "9.9.0", idempotency_key: key });
+    assert.equal(early.data.status, "applied");
+    assert.equal(early.data.released_on, "2026-12-20");
+    assert.equal(early.data.store_live_version, "1.2.2");
+    assert.match(early.data.warning, /not 9\.9\.0/);
+    assert.equal((await grow("growth_record_release", { ...base, version: "9.9.0", idempotency_key: key })).data.idempotent_replay, true);
+    assert.equal((await grow("growth_record_release", { ...base, version: "9.9.0", idempotency_key: newKey() })).data.error.code, "CONFLICT");
+
+    const live = await grow("growth_record_release", { ...base, version: "1.2.2", released_on: "2026-12-18", idempotency_key: newKey() });
+    assert.equal(live.data.warning, undefined);
+    for (const released_on of ["2026-12-21", "2026-02-30", "yesterday"]) {
+      const bad = await grow("growth_record_release", { ...base, version: "1.1.0", released_on, idempotency_key: newKey() });
+      assert.equal(bad.data.error.code, "VALIDATION_FAILED", released_on);
+    }
+    assert.equal((await grow("growth_record_release", { ...base, version: "1.1.0", idempotency_key: newKey() }, "bob-oauth")).data.error.code, "NOT_FOUND");
+    assert.equal((await h.api("POST", `/growth/apps/${appId}/releases`, { body: { version: "1.1.0", summary: base.summary } })).status, 401);
+
+    const due = await grow("growth_get_due", { app_id: appId });
+    assert.ok(due.data.waiting_for_measurement.some((c: any) => c.kind === "release" && c.summary.startsWith("Release 1.2.2")));
+    const undo = await grow("growth_rollback_change", { change_id: live.data.change_id, reason: "Trying to undo a release from here.", idempotency_key: newKey(), confirmed: true });
+    assert.equal(undo.data.error.code, "INVALID_STATE");
+  });
+
+  test("the guide and the connection instructions say who does what when two clients share an app", async () => {
+    const init = await h.mcp("initialize", { protocolVersion: "2025-06-18" }, { as: "alice", grow: true });
+    const guide = await h.mcp("resources/read", { uri: "gitdex://ai/grow.md" }, { as: "alice", grow: true });
+    for (const text of [init.body.result.instructions, guide.body.result.contents[0].text]) {
+      assert.match(text, /code client/);
+      assert.match(text, /growth client/);
+      assert.match(text, /growth_list_tasks/);
+      assert.match(text, /growth_record_release/);
+    }
+  });
+
   test("disconnecting and deleting the key are for the owner's browser session", async () => {
     assert.equal((await h.api("DELETE", `/growth/apps/${appId}`, { as: "alice-oauth" })).status, 403);
     assert.equal((await h.api("DELETE", `/growth/apps/${appId}`, { as: "bob" })).status, 404);
