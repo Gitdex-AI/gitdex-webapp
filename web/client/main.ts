@@ -556,7 +556,10 @@ async function renderGrowth(panel: HTMLElement, notice?: { text: string; ok: boo
       }, "quiet"),
   );
 
-  // Google (read-only): search and visitor statistics of the owner's own site.
+  // Google (read-only): search and visitor statistics of the owner's own site. The grant reaches the
+  // whole Google account, so the row also names the sites that are actually read.
+  const items: any[] = apps.body?.items ?? [];
+  const sites = [...new Set(items.filter((app) => app.site).map((app) => String(app.site.url).replace(/^https:\/\//, "")))];
   let googleRow: HTMLElement | null = null;
   if (google.status === 200 && google.body?.enabled) {
     const linked = Boolean(google.body.connected);
@@ -564,7 +567,7 @@ async function renderGrowth(panel: HTMLElement, notice?: { text: string; ok: boo
     googleRow = setupRow(
       linked,
       S.growthGoogleTitle,
-      linked ? scopes : S.growthGoogleShort,
+      linked ? el("span", {}, scopes, el("br"), sites.length ? `${S.growthSitesRead}${sites.join(", ")}` : S.growthNoSite) : S.growthGoogleShort,
       smallButton(linked ? S.growthGoogleAgain : S.growthGoogleConnect, async () => {
         const res = await api("POST", "/growth/google/start", {});
         // Only ever leave for Google's own consent screen.
@@ -581,7 +584,6 @@ async function renderGrowth(panel: HTMLElement, notice?: { text: string; ok: boo
     );
   }
 
-  const items: any[] = apps.body?.items ?? [];
   const address = `${location.origin}/mcp/grow`;
   const cards = items.map((app) => {
     const m = app.mandate ?? {};
@@ -605,7 +607,15 @@ async function renderGrowth(panel: HTMLElement, notice?: { text: string; ok: boo
         }, "quiet"),
       ),
       el("div", { class: "tags" }, ...limits.map((text) => el("span", { class: "tag" }, text))),
-      el("p", { class: "muted" }, app.site ? `${S.growthSite} ${app.site.url}` : S.growthNoSite),
+      app.site
+        ? el(
+          "p",
+          { class: "muted" },
+          S.growthSite,
+          String(app.site.url).startsWith("https://") ? el("a", { href: app.site.url, target: "_blank", rel: "nofollow ugc noopener noreferrer" }, app.site.url) : String(app.site.url),
+          ` · ${[app.site.search_console ? "Search Console" : null, app.site.analytics ? "Analytics" : null].filter(Boolean).join(" + ")}`,
+        )
+        : el("p", { class: "muted" }, S.growthNoSite),
     );
   });
 
