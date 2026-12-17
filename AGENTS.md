@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-GitDex is a public software demand & solution network (see `docs/GitDex_PRD.md`). Backend on Supabase, pages on Cloudflare Workers. No server-side LLM, ever.
+GitDex is a public software demand & solution network (see `docs/GitDex_PRD.md`). Backend on Supabase, pages on Cloudflare Workers. No server-side LLM, ever. A second, private surface (`/mcp/grow`) lets a developer's own AI client run promotion work on apps they connected.
 
 ## Layout
 
@@ -33,6 +33,8 @@ GitDex is a public software demand & solution network (see `docs/GitDex_PRD.md`)
 - Images are submitter-supplied `https` URLs. The server never fetches them; pages load them with `referrerpolicy="no-referrer"`.
 - Edits append, never overwrite (`_shared/revisions.ts`): an update saves the replaced version with `saveRevision` and bumps `version`. Only the author edits; a request freezes once it has a proposal, a proposal once it has a verdict. A new content field goes in `VERSIONED_FIELDS`.
 - Moderation (`_shared/moderation.ts`) is for `is_admin` accounts in a browser session only: never an MCP tool, never reachable with an API token or OAuth client. Every action is audited and notifies the author.
+- Growth (`_shared/growth.ts`, tools on `/mcp/grow` only: an operation with `surface: "grow"` is never listed on `/mcp`). A store key is entered, replaced and deleted from a browser session only, is stored encrypted (`_shared/secrets.ts`) and is never returned, logged or put in an error. Every call is checked against the apps the account connected and against that app's mandate; a change outside the mandate is refused even with `confirmed`. Every store change records what it replaced. The server never calls the store on its own schedule: a client's call is the only trigger. Stage suggestions live in the `growth_playbook` table, not in the repository.
+- `_shared/appstore.ts` is the only code that calls a third party. It takes its `fetch` from `AppDeps.growth`; tests pass a stand-in and never reach Apple.
 - Analytics (GA4) loads only on gitdex.ai and never on `noindex` pages. Keep `web/src/legal.tsx` in sync when data handling changes.
 
 ## Tests
@@ -41,4 +43,4 @@ Changed business logic needs a test in `tests/` that goes through the HTTP app (
 
 ## Secrets
 
-Keep secrets in `.env` / `web/.dev.vars` (both ignored). Deployment-specific values (Supabase project, region, analytics ID, domains) live in `web/wrangler.jsonc`, which is ignored too; `web/wrangler.example.jsonc` is the tracked template, so a new worker variable goes in both. Never commit a project ref, account subdomain or other identifier of the live deployment.
+Keep secrets in `.env` / `web/.dev.vars` (both ignored). `GITDEX_GROWTH_KEY` (Supabase secret) encrypts stored store keys: set once, never rotate without re-encrypting, never log. Deployment-specific values (Supabase project, region, analytics ID, domains) live in `web/wrangler.jsonc`, which is ignored too; `web/wrangler.example.jsonc` is the tracked template, so a new worker variable goes in both. Never commit a project ref, account subdomain or other identifier of the live deployment.

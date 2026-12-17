@@ -19,6 +19,17 @@ export interface Ctx {
   client: string;
   /** Public site origin used to build record links. */
   baseUrl: string;
+  /** Set when the growth endpoint is configured on this deployment. */
+  growth?: GrowthDeps | null;
+}
+
+/** What the growth services need from the runtime (see `_shared/growth.ts`). */
+export interface GrowthDeps {
+  /** 32 random bytes in base64; encrypts the store keys users hand over. */
+  secretKey: string;
+  /** Outbound HTTP for the store API. Tests pass a stand-in. */
+  fetch(url: string, init?: RequestInit): Promise<Response>;
+  now?(): number;
 }
 
 export function requireActor(ctx: Ctx): Actor {

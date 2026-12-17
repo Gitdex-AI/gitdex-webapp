@@ -2,12 +2,12 @@
 // REST and MCP adapters over the shared operation registry.
 
 import { actorFromApiToken, API_TOKEN_PREFIX, ensureProfile, type VerifiedUser } from "./account.ts";
-import { type Actor, type Ctx, enforceRateLimit, requireActor } from "./common.ts";
+import { type Actor, type Ctx, enforceRateLimit, type GrowthDeps, requireActor } from "./common.ts";
 import type { Db } from "./db.ts";
 import { GitdexError, toGitdexError } from "./errors.ts";
-import { GUIDE_NAMES, guideDocs, mcpInstructions, PROMPTS } from "./guide.ts";
+import { GROW_PROMPT, growGuide, growInstructions, GUIDE_NAMES, guideDocs, mcpInstructions, PROMPTS } from "./guide.ts";
 import { buildOpenApi } from "./openapi.ts";
-import { MCP_TOOLS, type Operation, OPERATIONS, toolInputSchema } from "./operations.ts";
+import { GROW_TOOLS, MCP_TOOLS, type Operation, OPERATIONS, toolInputSchema } from "./operations.ts";
 import { sha256Hex, stableStringify } from "./validate.ts";
 
 export const VERSION = "1.0.0";
@@ -22,8 +22,13 @@ export interface AppDeps {
   authServer: string;
   /** Shared secret proving a request came through the web worker (trusts its client IP header). */
   proxySecret?: string;
+  /** Enables the growth endpoint (/mcp/grow). Left out, its operations answer that they are not enabled. */
+  growth?: GrowthDeps;
   onError?(err: unknown): void;
 }
+
+/** Which MCP endpoint a request came in on. Each lists its own tools and nothing else. */
+type McpSurface = "full" | "public" | "grow";
 
 const LIMITS = {
   anonReadsPerMinute: 120,
@@ -48,9 +53,9 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
   });
 }
 
-export function protectedResourceMetadata(deps: { baseUrl: string; authServer: string }) {
+export function protectedResourceMetadata(deps: { baseUrl: string; authServer: string; path?: "/mcp" | "/mcp/grow" }) {
   return {
-    resource: `${deps.baseUrl}/mcp`,
+    resource: `${deps.baseUrl}${deps.path ?? "/mcp"}`,
     authorization_servers: [deps.authServer],
     bearer_methods_supported: ["header"],
     resource_name: "GitDex",
@@ -74,7 +79,8 @@ const ROUTES: Compiled[] = OPERATIONS.map((op) => {
 });
 
 export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
-  const challengeFor = (base: string) => `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`;
+  const challengeFor = (base: string, surface: McpSurface = "full") =>
+    `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp${surface === "grow" ? "/grow" : ""}"`;
   const trustedProxy = (req: Request) =>
     Boolean(deps.proxySecret) && req.headers.get("x-gitdex-proxy-secret") === deps.proxySecret;
 
@@ -219,8 +225,13 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
 
   const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-  function toolList(publicOnly: boolean) {
-    return MCP_TOOLS.filter((op) => !publicOnly || (op.access === "public" && op.kind === "read")).map((op) => ({
+  function toolsOf(surface: McpSurface): Operation[] {
+    if (surface === "grow") return GROW_TOOLS;
+    return MCP_TOOLS.filter((op) => surface === "full" || (op.access === "public" && op.kind === "read"));
+  }
+
+  function toolList(surface: McpSurface) {
+    return toolsOf(surface).map((op) => ({
       name: op.name,
       title: op.title,
       description: op.description,
@@ -235,7 +246,9 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     }));
   }
 
-  async function handleRpc(message: Record<string, unknown>, ctx: Ctx, publicOnly: boolean): Promise<unknown | null> {
+  async function handleRpc(message: Record<string, unknown>, ctx: Ctx, surface: McpSurface): Promise<unknown | null> {
+    const publicOnly = surface === "public";
+    const grow = surface === "grow";
     const id = message.id;
     const method = String(message.method ?? "");
     const params = (message.params && typeof message.params === "object" ? message.params : {}) as Record<string, unknown>;
@@ -251,17 +264,20 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         return ok({
           protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
           capabilities: { tools: {}, prompts: {}, resources: {} },
-          serverInfo: { name: "gitdex", title: "GitDex", version: VERSION },
-          instructions: mcpInstructions(ctx.baseUrl),
+          serverInfo: grow
+            ? { name: "gitdex-grow", title: "GitDex Grow", version: VERSION }
+            : { name: "gitdex", title: "GitDex", version: VERSION },
+          instructions: grow ? growInstructions(ctx.baseUrl) : mcpInstructions(ctx.baseUrl),
         });
       }
       case "ping":
         return ok({});
       case "tools/list":
-        return ok({ tools: toolList(publicOnly) });
+        return ok({ tools: toolList(surface) });
       case "tools/call": {
         const name = String(params.name ?? "");
-        const op = MCP_TOOLS.find((t) => t.name === name);
+        // The directory endpoints and the growth endpoint never serve each other's tools.
+        const op = (grow ? GROW_TOOLS : MCP_TOOLS).find((t) => t.name === name);
         if (!op) return fail(-32602, `Unknown tool: ${name}`);
         const args = { ...((params.arguments && typeof params.arguments === "object" ? params.arguments : {}) as Record<string, unknown>) };
         const confirmed = args.confirmed === true;
@@ -285,6 +301,11 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         }
       }
       case "prompts/list":
+        if (grow) {
+          return ok({
+            prompts: [{ name: GROW_PROMPT.name, title: GROW_PROMPT.title, description: GROW_PROMPT.description, arguments: [GROW_PROMPT.argument] }],
+          });
+        }
         return ok({
           prompts: PROMPTS.map((p) => ({
             name: p.name,
@@ -294,6 +315,18 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
           })),
         });
       case "prompts/get": {
+        if (grow) {
+          if (params.name !== GROW_PROMPT.name) return fail(-32602, `Unknown prompt: ${String(params.name)}`);
+          const given = (params.arguments ?? {}) as Record<string, unknown>;
+          const app = typeof given[GROW_PROMPT.argument.name] === "string" ? String(given[GROW_PROMPT.argument.name]).slice(0, 300) : "";
+          return ok({
+            description: GROW_PROMPT.description,
+            messages: [{
+              role: "user",
+              content: { type: "text", text: `${GROW_PROMPT.lead}${app ? `: ${app}` : "."}\n\nFollow this guide using the GitDex growth tools:\n\n${growGuide(ctx.baseUrl)}` },
+            }],
+          });
+        }
         const prompt = PROMPTS.find((p) => p.name === params.name);
         if (!prompt) return fail(-32602, `Unknown prompt: ${String(params.name)}`);
         const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -310,6 +343,9 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         });
       }
       case "resources/list":
+        if (grow) {
+          return ok({ resources: [{ uri: "gitdex://ai/grow.md", name: "grow.md", title: "GitDex growth guide", mimeType: "text/markdown" }] });
+        }
         return ok({
           resources: GUIDE_NAMES.map((name) => ({
             uri: `gitdex://ai/${name}.md`,
@@ -322,7 +358,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         return ok({ resourceTemplates: [] });
       case "resources/read": {
         const match = /^gitdex:\/\/ai\/(\w+)\.md$/.exec(String(params.uri ?? ""));
-        const text = match ? docs[match[1]] : undefined;
+        const text = !match ? undefined : grow ? (match[1] === "grow" ? growGuide(ctx.baseUrl) : undefined) : docs[match[1]];
         if (!text) return fail(-32002, `Unknown resource: ${String(params.uri)}`);
         return ok({ contents: [{ uri: params.uri, mimeType: "text/markdown", text }] });
       }
@@ -331,7 +367,8 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     }
   }
 
-  async function handleMcp(req: Request, ctx: Ctx, publicOnly: boolean): Promise<Response> {
+  async function handleMcp(req: Request, ctx: Ctx, surface: McpSurface): Promise<Response> {
+    const publicOnly = surface === "public";
     if (req.method !== "POST") {
       // Stateless server: no SSE stream to open and no session to delete.
       return json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Use POST for MCP requests." } }, 405, {
@@ -342,7 +379,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       return json(
         new GitdexError("AUTH_REQUIRED", `Sign in to use GitDex tools, or use ${ctx.baseUrl}/mcp/public for read-only access.`).toJSON(),
         401,
-        { "www-authenticate": challengeFor(ctx.baseUrl) },
+        { "www-authenticate": challengeFor(ctx.baseUrl, surface) },
       );
     }
     let payload: unknown;
@@ -358,7 +395,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         responses.push({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } });
         continue;
       }
-      const response = await handleRpc(message as Record<string, unknown>, ctx, publicOnly);
+      const response = await handleRpc(message as Record<string, unknown>, ctx, surface);
       if (response) responses.push(response);
     }
     if (!responses.length) return new Response(null, { status: 202, headers: CORS });
@@ -372,7 +409,8 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const url = new URL(req.url);
     // Supabase serves this function under /api; accept the bare paths too.
     const path = url.pathname.replace(/^\/functions\/v1/, "").replace(/\/+$/, "") || "/";
-    const isMcp = /^(\/api)?\/mcp(\/public)?$/.test(path);
+    const isMcp = /^(\/api)?\/mcp(\/public|\/grow)?$/.test(path);
+    const surface: McpSurface = path.endsWith("/public") ? "public" : path.endsWith("/grow") ? "grow" : "full";
     const baseUrl = publicOrigin(req);
     try {
       const actor = await resolveActor(req);
@@ -388,8 +426,9 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
         actor,
         baseUrl,
         client: `${isMcp ? "mcp" : "rest"}:${actor?.via ?? "anonymous"}:${agent}`,
+        growth: deps.growth ?? null,
       };
-      if (isMcp) return await handleMcp(req, ctx, path.endsWith("/public"));
+      if (isMcp) return await handleMcp(req, ctx, surface);
       if (path === "/api/health" || path === "/health") return json({ ok: true, version: VERSION });
       if (path.startsWith("/api/v1")) return await handleRest(req, url, path.slice("/api/v1".length), ctx);
       throw new GitdexError("NOT_FOUND", `Nothing is served at ${path}.`);
@@ -397,7 +436,7 @@ export function createApp(deps: AppDeps): (req: Request) => Promise<Response> {
       const error = toGitdexError(err);
       if (error.code === "INTERNAL") deps.onError?.(err);
       const headers: Record<string, string> = {};
-      if (error.code === "AUTH_REQUIRED") headers["www-authenticate"] = isMcp ? challengeFor(baseUrl) : "Bearer";
+      if (error.code === "AUTH_REQUIRED") headers["www-authenticate"] = isMcp ? challengeFor(baseUrl, surface) : "Bearer";
       if (error.code === "RATE_LIMITED" && error.details?.retry_after_seconds) {
         headers["retry-after"] = String(error.details.retry_after_seconds);
       }

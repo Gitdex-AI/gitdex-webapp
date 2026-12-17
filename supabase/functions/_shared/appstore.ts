@@ -1,0 +1,385 @@
+// App Store Connect API client: the calls the growth endpoint needs, and
+// nothing else. Web Crypto and fetch only, so it runs on Deno, Workers and
+// Node; tests pass their own `fetch` and never reach Apple.
+//
+// Every request is signed with the owner's own team key (ES256 JWT, 20 minute
+// lifetime at most, audience "appstoreconnect-v1").
+
+import { GitdexError } from "./errors.ts";
+import { fromBase64, toBase64Url } from "./secrets.ts";
+
+export const APP_STORE_API = "https://api.appstoreconnect.apple.com";
+
+export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
+
+export interface StoreKey {
+  issuerId: string;
+  keyId: string;
+  /** The .p8 file: PKCS#8 PEM of a P-256 private key. */
+  privateKey: string;
+  vendorNumber: string | null;
+}
+
+// deno-lint-ignore no-explicit-any
+type Json = any;
+
+const LIVE_STATES = ["READY_FOR_SALE", "READY_FOR_DISTRIBUTION"];
+const EDITABLE_STATES = ["PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"];
+
+/** Checks that the text is a P-256 PKCS#8 key the server can sign with. */
+export async function importSigningKey(pem: string): Promise<CryptoKey> {
+  const body = pem.replace(/-----(BEGIN|END) PRIVATE KEY-----/g, "").trim();
+  if (!body || !/^[A-Za-z0-9+/=\s]+$/.test(body)) throw new Error("not a PEM private key");
+  return await crypto.subtle.importKey("pkcs8", fromBase64(body), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+}
+
+export interface Listing {
+  locale: string;
+  name: string | null;
+  subtitle: string | null;
+  keywords: string | null;
+  description: string | null;
+  promotional_text: string | null;
+  live_version: string | null;
+  /** A version still being prepared, the only place keywords and description can change. */
+  editable_version: string | null;
+  /** Fields the store accepts a change for right now. */
+  editable_fields: string[];
+}
+
+interface ListingRefs {
+  listing: Listing;
+  infoLocalizationId: string | null;
+  infoEditable: boolean;
+  liveLocalizationId: string | null;
+  editableLocalizationId: string | null;
+}
+
+export interface SubscriptionInfo {
+  id: string;
+  name: string;
+  product_id: string;
+  period: string | null;
+  state: string | null;
+}
+
+export interface PriceInfo {
+  territory: string;
+  current: string | null;
+  scheduled: { price: string; start_date: string }[];
+}
+
+export interface SalesRow {
+  day: string;
+  appleId: string;
+  parentSku: string;
+  sku: string;
+  productType: string;
+  units: number;
+  proceeds: number;
+  currency: string;
+}
+
+export class AppStore {
+  key: StoreKey;
+  fetcher: Fetcher;
+  now: () => number;
+  cached: { token: string; expires: number } | null = null;
+
+  constructor(key: StoreKey, fetcher: Fetcher, now: () => number = Date.now) {
+    this.key = key;
+    this.fetcher = fetcher;
+    this.now = now;
+  }
+
+  async token(): Promise<string> {
+    const seconds = Math.floor(this.now() / 1000);
+    if (this.cached && this.cached.expires - 60 > seconds) return this.cached.token;
+    let signingKey: CryptoKey;
+    try {
+      signingKey = await importSigningKey(this.key.privateKey);
+    } catch {
+      throw new GitdexError("INVALID_STATE", "The stored App Store Connect key is not a valid .p8 private key. Enter it again on your account page.");
+    }
+    const encode = (value: unknown) => toBase64Url(new TextEncoder().encode(JSON.stringify(value)));
+    const expires = seconds + 600;
+    const unsigned = `${encode({ alg: "ES256", kid: this.key.keyId, typ: "JWT" })}.${
+      encode({ iss: this.key.issuerId, iat: seconds, exp: expires, aud: "appstoreconnect-v1" })
+    }`;
+    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signingKey, new TextEncoder().encode(unsigned));
+    const token = `${unsigned}.${toBase64Url(new Uint8Array(signature))}`;
+    this.cached = { token, expires };
+    return token;
+  }
+
+  /** Turns a store refusal into the GitDex error contract, keeping Apple's own explanation. */
+  async failure(response: Response): Promise<GitdexError> {
+    let detail = "";
+    try {
+      const body = await response.json();
+      detail = (body?.errors ?? []).map((e: Json) => e?.detail ?? e?.title).filter(Boolean).join(" ").slice(0, 500);
+    } catch {
+      detail = "";
+    }
+    const store = { store_status: response.status, ...(detail ? { store_message: detail } : {}) };
+    if (response.status === 401) {
+      return new GitdexError("INVALID_STATE", "App Store Connect rejected the stored key. It may be revoked; enter a new one on your account page.", store);
+    }
+    if (response.status === 403) {
+      return new GitdexError("FORBIDDEN", "The stored App Store Connect key is not allowed to do this. Check the role of the key.", store);
+    }
+    if (response.status === 404) return new GitdexError("NOT_FOUND", "App Store Connect has no such record for this key.", store);
+    if (response.status === 429) return new GitdexError("RATE_LIMITED", "App Store Connect is rate limiting this key.", { ...store, retry_after_seconds: 60 });
+    if (response.status >= 500) return new GitdexError("CONFLICT", "App Store Connect is not available right now. Nothing was changed by this call.", store);
+    return new GitdexError("INVALID_STATE", detail || "App Store Connect refused the request.", store);
+  }
+
+  async send(method: string, pathOrUrl: string, body?: unknown, accept = "application/json"): Promise<Response> {
+    const url = pathOrUrl.startsWith("https://") ? pathOrUrl : `${APP_STORE_API}${pathOrUrl}`;
+    // Pagination links come from the response body: only ever follow them back to the same host.
+    if (!url.startsWith(`${APP_STORE_API}/`)) throw new GitdexError("INVALID_STATE", "Unexpected address in an App Store Connect response.");
+    const headers: Record<string, string> = { authorization: `Bearer ${await this.token()}`, accept };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    return await this.fetcher(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  }
+
+  async json(method: string, path: string, body?: unknown): Promise<Json> {
+    const response = await this.send(method, path, body);
+    if (!response.ok) throw await this.failure(response);
+    return response.status === 204 ? null : await response.json();
+  }
+
+  // ---- app -----------------------------------------------------------------
+
+  async getApp(appId: string): Promise<{ id: string; name: string; bundle_id: string | null; sku: string | null; primary_locale: string }> {
+    const body = await this.json("GET", `/v1/apps/${encodeURIComponent(appId)}?fields[apps]=name,bundleId,sku,primaryLocale`);
+    const a = body?.data?.attributes ?? {};
+    return {
+      id: String(body?.data?.id ?? appId),
+      name: String(a.name ?? ""),
+      bundle_id: a.bundleId ?? null,
+      sku: a.sku ?? null,
+      primary_locale: String(a.primaryLocale ?? "en-US"),
+    };
+  }
+
+  // ---- listing --------------------------------------------------------------
+
+  async listingRefs(appId: string, locale: string): Promise<ListingRefs> {
+    const id = encodeURIComponent(appId);
+    const [infos, versions] = await Promise.all([
+      this.json(
+        "GET",
+        `/v1/apps/${id}/appInfos?include=appInfoLocalizations&fields[appInfoLocalizations]=locale,name,subtitle&limit=10&limit[appInfoLocalizations]=50`,
+      ),
+      this.json(
+        "GET",
+        `/v1/apps/${id}/appStoreVersions?filter[platform]=IOS&limit=10&include=appStoreVersionLocalizations` +
+          `&fields[appStoreVersions]=versionString,appStoreState,appVersionState,createdDate` +
+          `&fields[appStoreVersionLocalizations]=locale,keywords,description,promotionalText&limit[appStoreVersionLocalizations]=50`,
+      ),
+    ]);
+    const included = (body: Json, type: string): Map<string, Json> =>
+      new Map((body?.included ?? []).filter((x: Json) => x.type === type).map((x: Json) => [x.id, x]));
+    const pick = (body: Json, parent: Json, relation: string, type: string): Json | null => {
+      const byId = included(body, type);
+      for (const ref of parent?.relationships?.[relation]?.data ?? []) {
+        const item = byId.get(ref.id);
+        if (item?.attributes?.locale === locale) return item;
+      }
+      return null;
+    };
+    const stateOf = (x: Json): string => String(x?.attributes?.appVersionState ?? x?.attributes?.appStoreState ?? x?.attributes?.state ?? "");
+
+    const infoList: Json[] = infos?.data ?? [];
+    const editableInfo = infoList.find((x) => EDITABLE_STATES.includes(stateOf(x)));
+    const info = editableInfo ?? infoList.find((x) => LIVE_STATES.includes(stateOf(x))) ?? infoList[0] ?? null;
+    const infoLocalization = info ? pick(infos, info, "appInfoLocalizations", "appInfoLocalizations") : null;
+
+    const versionList: Json[] = versions?.data ?? [];
+    const live = versionList.find((x) => LIVE_STATES.includes(stateOf(x))) ?? null;
+    const editable = versionList.find((x) => EDITABLE_STATES.includes(stateOf(x))) ?? null;
+    const liveLoc = live ? pick(versions, live, "appStoreVersionLocalizations", "appStoreVersionLocalizations") : null;
+    const editableLoc = editable ? pick(versions, editable, "appStoreVersionLocalizations", "appStoreVersionLocalizations") : null;
+    // What a visitor sees today comes from the live version; a version in preparation shows what is queued.
+    const shown = liveLoc ?? editableLoc;
+
+    const editableFields: string[] = [];
+    if (infoLocalization && editableInfo) editableFields.push("name", "subtitle");
+    if (editableLoc) editableFields.push("keywords", "description");
+    if (liveLoc || editableLoc) editableFields.push("promotional_text");
+
+    return {
+      listing: {
+        locale,
+        name: infoLocalization?.attributes?.name ?? null,
+        subtitle: infoLocalization?.attributes?.subtitle ?? null,
+        keywords: (editableLoc ?? shown)?.attributes?.keywords ?? null,
+        description: (editableLoc ?? shown)?.attributes?.description ?? null,
+        promotional_text: shown?.attributes?.promotionalText ?? null,
+        live_version: live?.attributes?.versionString ?? null,
+        editable_version: editable?.attributes?.versionString ?? null,
+        editable_fields: editableFields,
+      },
+      infoLocalizationId: infoLocalization?.id ?? null,
+      infoEditable: Boolean(editableInfo),
+      liveLocalizationId: liveLoc?.id ?? null,
+      editableLocalizationId: editableLoc?.id ?? null,
+    };
+  }
+
+  async getListing(appId: string, locale: string): Promise<Listing> {
+    return (await this.listingRefs(appId, locale)).listing;
+  }
+
+  async patch(type: string, id: string, attributes: Record<string, string>): Promise<void> {
+    await this.json("PATCH", `/v1/${type}/${encodeURIComponent(id)}`, { data: { type, id, attributes } });
+  }
+
+  // ---- subscriptions --------------------------------------------------------
+
+  async listSubscriptions(appId: string): Promise<SubscriptionInfo[]> {
+    const body = await this.json(
+      "GET",
+      `/v1/apps/${encodeURIComponent(appId)}/subscriptionGroups?include=subscriptions&limit=50&limit[subscriptions]=50` +
+        `&fields[subscriptions]=name,productId,subscriptionPeriod,state`,
+    );
+    return (body?.included ?? []).filter((x: Json) => x.type === "subscriptions").map((x: Json) => ({
+      id: String(x.id),
+      name: String(x.attributes?.name ?? ""),
+      product_id: String(x.attributes?.productId ?? ""),
+      period: x.attributes?.subscriptionPeriod ?? null,
+      state: x.attributes?.state ?? null,
+    }));
+  }
+
+  async getPrice(subscriptionId: string, territory: string, today: string): Promise<PriceInfo> {
+    const body = await this.json(
+      "GET",
+      `/v1/subscriptions/${encodeURIComponent(subscriptionId)}/prices?filter[territory]=${encodeURIComponent(territory)}` +
+        `&include=subscriptionPricePoint&limit=50&fields[subscriptionPrices]=startDate,preserved&fields[subscriptionPricePoints]=customerPrice`,
+    );
+    const points = new Map<string, string>(
+      (body?.included ?? []).filter((x: Json) => x.type === "subscriptionPricePoints").map((x: Json) => [x.id, String(x.attributes?.customerPrice ?? "")]),
+    );
+    const entries = (body?.data ?? [])
+      // A preserved price is what earlier subscribers keep paying, not what a new one is offered.
+      .filter((x: Json) => x.attributes?.preserved !== true)
+      .map((x: Json) => ({
+        start: (x.attributes?.startDate ?? "") as string,
+        price: points.get(x.relationships?.subscriptionPricePoint?.data?.id) ?? "",
+      }))
+      .filter((x: { price: string }) => x.price);
+    const inEffect = entries.filter((x: { start: string }) => !x.start || x.start <= today).sort((a: { start: string }, b: { start: string }) =>
+      a.start < b.start ? 1 : -1
+    );
+    return {
+      territory,
+      current: inEffect[0]?.price ?? null,
+      scheduled: entries.filter((x: { start: string }) => x.start > today).map((x: { start: string; price: string }) => ({ price: x.price, start_date: x.start })),
+    };
+  }
+
+  /** The store only sells at fixed price points; returns the one that matches exactly, or the nearest ones. */
+  async findPricePoint(subscriptionId: string, territory: string, price: number): Promise<{ id: string | null; nearest: string[] }> {
+    let url: string | null = `/v1/subscriptions/${encodeURIComponent(subscriptionId)}/pricePoints?filter[territory]=${
+      encodeURIComponent(territory)
+    }&limit=200&fields[subscriptionPricePoints]=customerPrice`;
+    const seen: { id: string; value: number; text: string }[] = [];
+    for (let page = 0; url && page < 10; page++) {
+      const body: Json = await this.json("GET", url);
+      for (const item of body?.data ?? []) {
+        const text = String(item.attributes?.customerPrice ?? "");
+        const value = Number(text);
+        if (!Number.isFinite(value)) continue;
+        if (Math.abs(value - price) < 0.0001) return { id: String(item.id), nearest: [] };
+        seen.push({ id: String(item.id), value, text });
+      }
+      url = typeof body?.links?.next === "string" ? body.links.next : null;
+    }
+    const nearest = seen.sort((a, b) => Math.abs(a.value - price) - Math.abs(b.value - price)).slice(0, 4).map((x) => x.text);
+    return { id: null, nearest };
+  }
+
+  async createPrice(subscriptionId: string, pricePointId: string, preserveCurrentPrice: boolean, startDate: string | null): Promise<string> {
+    const body = await this.json("POST", "/v1/subscriptionPrices", {
+      data: {
+        type: "subscriptionPrices",
+        attributes: { preserveCurrentPrice, ...(startDate ? { startDate } : {}) },
+        relationships: {
+          subscription: { data: { type: "subscriptions", id: subscriptionId } },
+          subscriptionPricePoint: { data: { type: "subscriptionPricePoints", id: pricePointId } },
+        },
+      },
+    });
+    return String(body?.data?.id ?? "");
+  }
+
+  // ---- sales ----------------------------------------------------------------
+
+  /** Daily sales summary (report SALES / SUMMARY / DAILY, version 1_0). An empty list means no sales that day. */
+  async salesReport(day: string): Promise<SalesRow[]> {
+    if (!this.key.vendorNumber) {
+      throw new GitdexError("INVALID_STATE", "Sales reports need the vendor number. Add it to the store key on your account page.");
+    }
+    const query = new URLSearchParams({
+      "filter[frequency]": "DAILY",
+      "filter[reportType]": "SALES",
+      "filter[reportSubType]": "SUMMARY",
+      "filter[version]": "1_0",
+      "filter[vendorNumber]": this.key.vendorNumber,
+      "filter[reportDate]": day,
+    });
+    const response = await this.send("GET", `/v1/salesReports?${query}`, undefined, "application/a-gzip, application/json");
+    // The store answers 404 for a day without sales, and for a day whose report is not out yet.
+    if (response.status === 404) return [];
+    if (!response.ok) throw await this.failure(response);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    let text: string;
+    if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+      text = await new Response(stream).text();
+    } else {
+      text = new TextDecoder().decode(bytes);
+    }
+    return parseSalesReport(text, day);
+  }
+}
+
+/** Tab-separated report with a header line; columns are looked up by name. */
+export function parseSalesReport(text: string, day: string): SalesRow[] {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim());
+  if (lines.length < 2) return [];
+  const header = lines[0].split("\t").map((name) => name.trim());
+  const at = (name: string) => header.indexOf(name);
+  const col = {
+    sku: at("SKU"),
+    type: at("Product Type Identifier"),
+    units: at("Units"),
+    proceeds: at("Developer Proceeds"),
+    currency: at("Currency of Proceeds"),
+    appleId: at("Apple Identifier"),
+    parent: at("Parent Identifier"),
+  };
+  if (col.type < 0 || col.units < 0 || col.appleId < 0) return [];
+  return lines.slice(1).map((line) => {
+    const cells = line.split("\t");
+    const cell = (index: number) => (index >= 0 ? (cells[index] ?? "").trim() : "");
+    const units = Number(cell(col.units));
+    const each = Number(cell(col.proceeds));
+    return {
+      day,
+      appleId: cell(col.appleId),
+      parentSku: cell(col.parent),
+      sku: cell(col.sku),
+      productType: cell(col.type),
+      units: Number.isFinite(units) ? units : 0,
+      // "Developer Proceeds" is per unit.
+      proceeds: Number.isFinite(units) && Number.isFinite(each) ? units * each : 0,
+      currency: cell(col.currency) || "USD",
+    };
+  });
+}
+
+/** Product type identifiers of a first download of the app itself (not an update or a re-download). */
+export const DOWNLOAD_TYPES = ["1", "1F", "1T", "F1", "1E", "1EP", "1EU"];

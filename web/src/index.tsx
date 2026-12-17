@@ -6,7 +6,7 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { protectedResourceMetadata } from "../../supabase/functions/_shared/app.ts";
-import { GUIDE_NAMES, guideDocs } from "../../supabase/functions/_shared/guide.ts";
+import { growGuide, GUIDE_NAMES, guideDocs } from "../../supabase/functions/_shared/guide.ts";
 import { buildOpenApi } from "../../supabase/functions/_shared/openapi.ts";
 import { type Lang, translator } from "./i18n.ts";
 import { PrivacyPage, TermsPage } from "./legal.tsx";
@@ -188,6 +188,22 @@ app.all("/api/v1/*", (c) => {
 app.all("/api/v1", (c) => proxy(c, `${apiBase(c)}/v1`));
 app.all("/mcp", (c) => proxy(c, `${apiBase(c)}/mcp`));
 app.all("/mcp/public", (c) => proxy(c, `${apiBase(c)}/mcp/public`));
+app.all("/mcp/grow", (c) => proxy(c, `${apiBase(c)}/mcp/grow`));
+
+// Tracked link of the growth endpoint: count the visit, then send the visitor to the store.
+// The target is only ever an apps.apple.com address (checked by the database and again here).
+app.get("/go/:slug", async (c) => {
+  const slug = c.req.param("slug");
+  if (!/^[a-z0-9]{4,40}$/.test(slug)) return c.notFound();
+  const res = await fetch(`${apiBase(c)}/v1/growth/links/${slug}/hit`, { headers: { ...proxyHeaders(c), "x-gitdex-client": "web-go" } });
+  if (!res.ok) return c.notFound();
+  const target = String(((await res.json()) as { target_url?: string }).target_url ?? "");
+  if (!target.startsWith("https://apps.apple.com/")) return c.notFound();
+  return new Response(null, {
+    status: 302,
+    headers: { location: target, "cache-control": "no-store", "x-robots-tag": "noindex", "referrer-policy": "no-referrer" },
+  });
+});
 
 const metadata = (c: C) =>
   c.json(protectedResourceMetadata({ baseUrl: new URL(c.req.url).origin, authServer: `${c.env.SUPABASE_URL}/auth/v1` }), 200, {
@@ -196,6 +212,12 @@ const metadata = (c: C) =>
   });
 app.get("/.well-known/oauth-protected-resource", metadata);
 app.get("/.well-known/oauth-protected-resource/mcp", metadata);
+app.get("/.well-known/oauth-protected-resource/mcp/grow", (c) =>
+  c.json(
+    protectedResourceMetadata({ baseUrl: new URL(c.req.url).origin, authServer: `${c.env.SUPABASE_URL}/auth/v1`, path: "/mcp/grow" }),
+    200,
+    { "access-control-allow-origin": "*", "cache-control": "public, max-age=300" },
+  ));
 // Older MCP clients look for authorization server metadata on the MCP origin.
 app.get("/.well-known/oauth-authorization-server", async (c) => {
   const upstream = await fetch(`${c.env.SUPABASE_URL}/.well-known/oauth-authorization-server/auth/v1`);
@@ -210,8 +232,9 @@ app.get("/openapi.json", (c) =>
 
 app.get("/ai/:file", (c) => {
   const name = c.req.param("file").replace(/\.md$/, "");
-  const docs = guideDocs(new URL(c.req.url).origin);
-  if (!c.req.param("file").endsWith(".md") || !(GUIDE_NAMES as readonly string[]).includes(name)) return c.notFound();
+  const origin = new URL(c.req.url).origin;
+  const docs: Record<string, string> = { ...guideDocs(origin), grow: growGuide(origin) };
+  if (!c.req.param("file").endsWith(".md") || !([...GUIDE_NAMES, "grow"] as string[]).includes(name)) return c.notFound();
   return c.body(docs[name], 200, {
     "content-type": "text/markdown; charset=utf-8",
     "access-control-allow-origin": "*",
@@ -232,6 +255,7 @@ app.get("/llms.txt", (c) => {
 - [OpenAPI](${origin}/openapi.json)
 - MCP (sign-in): ${origin}/mcp
 - MCP (read-only): ${origin}/mcp/public
+- MCP for growing your own app (sign-in): ${origin}/mcp/grow · [guide](${origin}/ai/grow.md)
 
 ## For people
 - [Software directory](${origin}/software)
@@ -244,7 +268,7 @@ app.get("/llms.txt", (c) => {
 });
 
 app.get("/robots.txt", (c) =>
-  c.text(`User-agent: *\nAllow: /\nDisallow: /account\nDisallow: /admin\nDisallow: /history/\nDisallow: /login\nDisallow: /oauth/\nDisallow: /api/\nSitemap: ${new URL(c.req.url).origin}/sitemap.xml\n`));
+  c.text(`User-agent: *\nAllow: /\nDisallow: /account\nDisallow: /admin\nDisallow: /history/\nDisallow: /login\nDisallow: /oauth/\nDisallow: /api/\nDisallow: /go/\nSitemap: ${new URL(c.req.url).origin}/sitemap.xml\n`));
 
 app.get("/sitemap.xml", async (c) => {
   const origin = new URL(c.req.url).origin;
