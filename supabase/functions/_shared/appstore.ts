@@ -40,8 +40,10 @@ export interface Listing {
   keywords: string | null;
   description: string | null;
   promotional_text: string | null;
+  /** "What's New in This Version" of the version in preparation, or of the live one when there is none. */
+  whats_new: string | null;
   live_version: string | null;
-  /** A version still being prepared, the only place keywords and description can change. */
+  /** A version still being prepared, the only place keywords, description and whats_new can change. */
   editable_version: string | null;
   /** Fields the store accepts a change for right now. */
   editable_fields: string[];
@@ -165,6 +167,8 @@ export class AppStore {
 
   // ---- listing --------------------------------------------------------------
 
+  // fields[...] also limits relationships: one that is not listed is left out of
+  // the answer, and the localizations or price points can no longer be matched.
   async listingRefs(appId: string, locale: string): Promise<ListingRefs> {
     const id = encodeURIComponent(appId);
     const [infos, versions] = await Promise.all([
@@ -175,8 +179,8 @@ export class AppStore {
       this.json(
         "GET",
         `/v1/apps/${id}/appStoreVersions?filter[platform]=IOS&limit=10&include=appStoreVersionLocalizations` +
-          `&fields[appStoreVersions]=versionString,appStoreState,appVersionState,createdDate` +
-          `&fields[appStoreVersionLocalizations]=locale,keywords,description,promotionalText&limit[appStoreVersionLocalizations]=50`,
+          `&fields[appStoreVersions]=versionString,appStoreState,appVersionState,createdDate,appStoreVersionLocalizations` +
+          `&fields[appStoreVersionLocalizations]=locale,keywords,description,promotionalText,whatsNew&limit[appStoreVersionLocalizations]=50`,
       ),
     ]);
     const included = (body: Json, type: string): Map<string, Json> =>
@@ -206,7 +210,7 @@ export class AppStore {
 
     const editableFields: string[] = [];
     if (infoLocalization && editableInfo) editableFields.push("name", "subtitle");
-    if (editableLoc) editableFields.push("keywords", "description");
+    if (editableLoc) editableFields.push("keywords", "description", "whats_new");
     if (liveLoc || editableLoc) editableFields.push("promotional_text");
 
     return {
@@ -217,6 +221,7 @@ export class AppStore {
         keywords: (editableLoc ?? shown)?.attributes?.keywords ?? null,
         description: (editableLoc ?? shown)?.attributes?.description ?? null,
         promotional_text: shown?.attributes?.promotionalText ?? null,
+        whats_new: (editableLoc ?? shown)?.attributes?.whatsNew ?? null,
         live_version: live?.attributes?.versionString ?? null,
         editable_version: editable?.attributes?.versionString ?? null,
         editable_fields: editableFields,
@@ -257,7 +262,7 @@ export class AppStore {
     const body = await this.json(
       "GET",
       `/v1/subscriptions/${encodeURIComponent(subscriptionId)}/prices?filter[territory]=${encodeURIComponent(territory)}` +
-        `&include=subscriptionPricePoint&limit=50&fields[subscriptionPrices]=startDate,preserved&fields[subscriptionPricePoints]=customerPrice`,
+        `&include=subscriptionPricePoint&limit=50&fields[subscriptionPrices]=startDate,preserved,subscriptionPricePoint&fields[subscriptionPricePoints]=customerPrice`,
     );
     const points = new Map<string, string>(
       (body?.included ?? []).filter((x: Json) => x.type === "subscriptionPricePoints").map((x: Json) => [x.id, String(x.attributes?.customerPrice ?? "")]),

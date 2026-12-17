@@ -23,7 +23,7 @@ import { Validator } from "./validate.ts";
 const STORE = "app_store";
 /** Price changes are made for the United States storefront; other storefronts keep their price. */
 const PRICE_TERRITORY = "USA";
-const LISTING_LIMITS = { name: 30, subtitle: 30, keywords: 100, promotional_text: 170, description: 4000 } as const;
+const LISTING_LIMITS = { name: 30, subtitle: 30, keywords: 100, promotional_text: 170, description: 4000, whats_new: 4000 } as const;
 type ListingField = keyof typeof LISTING_LIMITS;
 const LISTING_FIELDS = Object.keys(LISTING_LIMITS) as ListingField[];
 const OUTCOMES = ["better", "worse", "no_change", "unclear"] as const;
@@ -530,7 +530,7 @@ async function applyListing(
   if (blocked.length) {
     throw new GitdexError(
       "INVALID_STATE",
-      `The store does not accept a change to ${blocked.join(", ")} right now. Name, subtitle, keywords and description can only change on a version that is being prepared for submission; promotional_text can change at any time. The owner creates a new version in App Store Connect (or uploads an update) first.`,
+      `The store does not accept a change to ${blocked.join(", ")} right now. Name, subtitle, keywords, description and whats_new can only change on a version that is being prepared for submission; promotional_text can change at any time. The owner creates a new version in App Store Connect (or uploads an update) first.`,
       { editable_fields: refs.listing.editable_fields, live_version: refs.listing.live_version, editable_version: refs.listing.editable_version },
     );
   }
@@ -542,13 +542,13 @@ async function applyListing(
   if (info.length) {
     steps.push({ type: "appInfoLocalizations", id: refs.infoLocalizationId!, fields: info, attributes: Object.fromEntries(info.map((f) => [f, wanted[f]!])) });
   }
-  const version = changed.filter((f) => f === "keywords" || f === "description");
+  const version = changed.filter((f) => f === "keywords" || f === "description" || f === "whats_new");
   if (version.length) {
     steps.push({
       type: "appStoreVersionLocalizations",
       id: refs.editableLocalizationId!,
       fields: version,
-      attributes: Object.fromEntries(version.map((f) => [f, wanted[f]!])),
+      attributes: Object.fromEntries(version.map((f) => [f === "whats_new" ? "whatsNew" : f, wanted[f]!])),
     });
   }
   if (changed.includes("promotional_text")) {
@@ -625,7 +625,7 @@ export async function updateListing(ctx: Ctx, input: unknown, opts: WriteOptions
         changes,
         reason,
         effect:
-          "promotional_text changes on the live page at once. name, subtitle, keywords and description are saved on the version being prepared and reach the store when that version passes review.",
+          "promotional_text changes on the live page at once. name, subtitle, keywords, description and whats_new are saved on the version being prepared and reach the store when that version passes review.",
         measured_after_days: measureDays,
         can_be_undone: "Yes, with growth_rollback_change, as long as the store still accepts the field.",
       },

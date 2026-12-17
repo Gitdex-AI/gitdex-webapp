@@ -26,6 +26,7 @@ interface Fake {
     subtitle: string;
     keywords: string;
     description: string;
+    whatsNew: string;
     promo: string;
     prices: { id: string; point: string; startDate: string | null; preserved: boolean }[];
     refusePatchOf: string | null;
@@ -41,6 +42,7 @@ async function createFake(): Promise<Fake> {
     subtitle: "Auto GPS Tracker, Log & Map",
     keywords: "drive,route",
     description: "Hit the road.",
+    whatsNew: "Bug fixes.",
     promo: "",
     prices: [{ id: "price-1", point: "pp-299", startDate: null, preserved: false }],
     refusePatchOf: null,
@@ -69,6 +71,21 @@ async function createFake(): Promise<Fake> {
     const method = init.method ?? "GET";
     const body = init.body ? JSON.parse(String(init.body)) : null;
     calls.push({ method, path: pathname, body });
+    // Like the real API: with fields[type]=a,b a record comes back with only those
+    // attributes, and only those relationships. A relationship left out is missing.
+    const json = (payload: any, status = 200) => {
+      const trim = (record: any) => {
+        const listed = record && searchParams.get(`fields[${record.type}]`)?.split(",");
+        if (!listed) return record;
+        const only = (part: any) => part && Object.fromEntries(Object.entries(part).filter(([name]) => listed.includes(name)));
+        return { ...record, attributes: only(record.attributes), relationships: only(record.relationships) };
+      };
+      const each = (part: any) => (Array.isArray(part) ? part.map(trim) : trim(part));
+      return new Response(JSON.stringify({ ...payload, data: each(payload.data), ...(payload.included ? { included: each(payload.included) } : {}) }), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    };
 
     // Signature, audience and lifetime are checked the way Apple documents them.
     const token = String(new Headers(init.headers).get("authorization") ?? "").replace(/^Bearer /, "");
@@ -96,7 +113,7 @@ async function createFake(): Promise<Fake> {
     }
     if (pathname === `/v1/apps/${APP_ID}/appStoreVersions`) {
       const versions = [{ type: "appStoreVersions", id: "v-live", attributes: { versionString: "1.2.2", appVersionState: "READY_FOR_DISTRIBUTION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-live" }] } } }];
-      const loc = (id: string) => ({ type: "appStoreVersionLocalizations", id, attributes: { locale: "en-US", keywords: state.keywords, description: state.description, promotionalText: state.promo } });
+      const loc = (id: string) => ({ type: "appStoreVersionLocalizations", id, attributes: { locale: "en-US", keywords: state.keywords, description: state.description, promotionalText: state.promo, whatsNew: state.whatsNew } });
       const included = [loc("vl-live")];
       if (editable) {
         versions.push({ type: "appStoreVersions", id: "v-new", attributes: { versionString: "1.3.0", appVersionState: "PREPARE_FOR_SUBMISSION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-new" }] } } });
@@ -114,6 +131,7 @@ async function createFake(): Promise<Fake> {
       if (state.refusePatchOf === "keywords" && a.keywords !== undefined) return error(409, "Keywords cannot be edited in the current state.");
       if (a.keywords !== undefined) state.keywords = a.keywords;
       if (a.description !== undefined) state.description = a.description;
+      if (a.whatsNew !== undefined) state.whatsNew = a.whatsNew;
       if (a.promotionalText !== undefined) state.promo = a.promotionalText;
       return json({ data: body.data });
     }
@@ -335,6 +353,21 @@ describe("growth endpoint", () => {
     assert.deepEqual(partial.data.applied_fields, ["subtitle"]);
     assert.match(partial.data.refused, /Keywords cannot be edited/);
     fake.state.refusePatchOf = null;
+
+    // Every field of the version in preparation is read and can be changed, "What's New" included.
+    const ready = (await grow("growth_get_status", { app_id: appId, days: 1 })).data.listing;
+    assert.equal(ready.editable_version, "1.3.0");
+    assert.deepEqual(ready.editable_fields, ["name", "subtitle", "keywords", "description", "whats_new", "promotional_text"]);
+    assert.deepEqual([ready.keywords, ready.description, ready.whats_new], ["drive,route", "Hit the road.", "Bug fixes."]);
+    const news = await grow("growth_update_listing", { app_id: appId, whats_new: "Yearly free trial.", reason: "Tell people about the new free trial.", idempotency_key: newKey(), confirmed: true });
+    assert.deepEqual(news.data.applied_fields, ["whats_new"]);
+    assert.equal(fake.state.whatsNew, "Yearly free trial.");
+    const patch = fake.calls.filter((c) => c.method === "PATCH").at(-1)!;
+    assert.equal(patch.path, "/v1/appStoreVersionLocalizations/vl-new");
+    assert.deepEqual(patch.body.data.attributes, { whatsNew: "Yearly free trial." });
+    const restored = await grow("growth_rollback_change", { change_id: news.data.change_id, reason: "The trial is not in this version.", idempotency_key: newKey(), confirmed: true });
+    assert.equal(restored.data.status, "applied");
+    assert.equal(fake.state.whatsNew, "Bug fixes.");
 
     const undoKey = newKey();
     const undoPreview = await grow("growth_rollback_change", { change_id: partial.data.change_id, reason: "Owner prefers the earlier subtitle.", idempotency_key: undoKey });

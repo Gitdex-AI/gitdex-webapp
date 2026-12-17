@@ -382,7 +382,7 @@ and the same \`idempotency_key\`.
 
 ## What the store allows
 - \`promotional_text\` changes on the live page at once.
-- \`name\`, \`subtitle\`, \`keywords\` and \`description\` change only on a version that is being
+- \`name\`, \`subtitle\`, \`keywords\`, \`description\` and \`whats_new\` change only on a version that is being
   prepared for submission, and go live when that version passes review. \`editable_fields\` in
   \`growth_get_status\` says what can change now. If the field you need is not there, the owner
   has to create a new version first: make that a step for them.
