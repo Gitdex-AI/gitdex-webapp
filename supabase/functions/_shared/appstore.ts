@@ -64,6 +64,37 @@ interface ListingRefs {
   versionLocalizationId: Record<VersionSlot, string | null>;
 }
 
+/** The version between preparation and release, and where it stands with App Review. */
+export interface VersionInReview {
+  version: string | null;
+  state: string | null;
+  build: { number: string; uploaded_at: string | null; state: string | null; expired: boolean } | null;
+  /** MANUAL, AFTER_APPROVAL or SCHEDULED: what happens once Apple approves it. */
+  release_type: string | null;
+  earliest_release: string | null;
+  phased_release: boolean;
+  /** Null until it is part of a submission. READY_FOR_REVIEW is a draft that was not sent. */
+  submission: { state: string; submitted_at: string | null } | null;
+}
+
+interface Submission {
+  id: string;
+  state: string;
+  submittedAt: string | null;
+  items: { id: string; versionId: string | null }[];
+}
+
+export interface ReviewRefs {
+  review: VersionInReview | null;
+  versionId: string | null;
+  /** "What's New" of the version, by locale. */
+  whatsNew: Record<string, string | null>;
+  /** The submission this version is part of. */
+  own: Submission | null;
+  /** A submission that was started but not sent; the store wants new items added to it. */
+  draft: Submission | null;
+}
+
 export interface SubscriptionInfo {
   id: string;
   name: string;
@@ -126,7 +157,9 @@ export class AppStore {
     let detail = "";
     try {
       const body = await response.json();
-      detail = (body?.errors ?? []).map((e: Json) => e?.detail ?? e?.title).filter(Boolean).join(" ").slice(0, 500);
+      // What is missing from a version is listed under associatedErrors, by record.
+      const all = (body?.errors ?? []).flatMap((e: Json) => [e, ...Object.values(e?.meta?.associatedErrors ?? {}).flat()]);
+      detail = [...new Set(all.map((e: Json) => e?.detail ?? e?.title).filter(Boolean))].join(" ").slice(0, 1500);
     } catch {
       detail = "";
     }
@@ -139,7 +172,7 @@ export class AppStore {
     }
     if (response.status === 404) return new GitdexError("NOT_FOUND", "App Store Connect has no such record for this key.", store);
     if (response.status === 429) return new GitdexError("RATE_LIMITED", "App Store Connect is rate limiting this key.", { ...store, retry_after_seconds: 60 });
-    if (response.status >= 500) return new GitdexError("CONFLICT", "App Store Connect is not available right now. Nothing was changed by this call.", store);
+    if (response.status >= 500) return new GitdexError("CONFLICT", "App Store Connect is not available right now. Read the current state again before retrying a change.", store);
     return new GitdexError("INVALID_STATE", detail || "App Store Connect refused the request.", store);
   }
 
@@ -250,6 +283,116 @@ export class AppStore {
 
   async patch(type: string, id: string, attributes: Record<string, string>): Promise<void> {
     await this.json("PATCH", `/v1/${type}/${encodeURIComponent(id)}`, { data: { type, id, attributes } });
+  }
+
+  // ---- App Review -----------------------------------------------------------
+
+  async reviewRefs(appId: string): Promise<ReviewRefs> {
+    const id = encodeURIComponent(appId);
+    const [versions, submissions] = await Promise.all([
+      this.json(
+        "GET",
+        `/v1/apps/${id}/appStoreVersions?filter[platform]=IOS&limit=10&include=build,appStoreVersionPhasedRelease,appStoreVersionLocalizations` +
+          `&fields[appStoreVersions]=versionString,appStoreState,appVersionState,releaseType,earliestReleaseDate,build,appStoreVersionPhasedRelease,appStoreVersionLocalizations` +
+          `&fields[builds]=version,uploadedDate,processingState,expired&fields[appStoreVersionPhasedReleases]=phasedReleaseState` +
+          `&fields[appStoreVersionLocalizations]=locale,whatsNew&limit[appStoreVersionLocalizations]=50`,
+      ),
+      this.json(
+        "GET",
+        `/v1/reviewSubmissions?filter[app]=${id}&filter[platform]=IOS&limit=10&fields[reviewSubmissions]=state,submittedDate` +
+          `&filter[state]=READY_FOR_REVIEW,WAITING_FOR_REVIEW,IN_REVIEW,UNRESOLVED_ISSUES,CANCELING,COMPLETING`,
+      ),
+    ]);
+    const stateOf = (x: Json): string | null => x?.attributes?.appVersionState ?? x?.attributes?.appStoreState ?? null;
+    const done = [...LIVE_STATES, "REPLACED_WITH_NEW_VERSION", "REMOVED_FROM_SALE", "DEVELOPER_REMOVED_FROM_SALE"];
+    const version: Json = (versions?.data ?? []).find((x: Json) => !done.includes(stateOf(x) ?? "")) ?? null;
+    const open: Submission[] = await Promise.all((submissions?.data ?? []).map(async (x: Json) => {
+      const items = await this.json(
+        "GET",
+        `/v1/reviewSubmissions/${encodeURIComponent(x.id)}/items?include=appStoreVersion&limit=50` +
+          `&fields[reviewSubmissionItems]=state,appStoreVersion&fields[appStoreVersions]=versionString`,
+      );
+      return {
+        id: String(x.id),
+        state: String(x.attributes?.state ?? ""),
+        submittedAt: x.attributes?.submittedDate ?? null,
+        items: (items?.data ?? []).filter((item: Json) => item.attributes?.state !== "REMOVED").map((item: Json) => ({
+          id: String(item.id),
+          versionId: item.relationships?.appStoreVersion?.data?.id ?? null,
+        })),
+      };
+    }));
+    const draft = open.find((x) => x.state === "READY_FOR_REVIEW") ?? null;
+    if (!version) return { review: null, versionId: null, whatsNew: {}, own: null, draft };
+
+    const own = open.find((x) => x.items.some((item) => item.versionId === version.id)) ?? null;
+    const related = (relation: string): Json[] => {
+      const ids = [version.relationships?.[relation]?.data ?? []].flat().map((ref: Json) => `${ref.type}/${ref.id}`);
+      return (versions?.included ?? []).filter((x: Json) => ids.includes(`${x.type}/${x.id}`));
+    };
+    const build = related("build")[0];
+    return {
+      review: {
+        version: version.attributes?.versionString ?? null,
+        state: stateOf(version),
+        build: build
+          ? {
+            number: String(build.attributes?.version ?? ""),
+            uploaded_at: build.attributes?.uploadedDate ?? null,
+            state: build.attributes?.processingState ?? null,
+            expired: build.attributes?.expired === true,
+          }
+          : null,
+        release_type: version.attributes?.releaseType ?? null,
+        earliest_release: version.attributes?.earliestReleaseDate ?? null,
+        phased_release: related("appStoreVersionPhasedRelease").length > 0,
+        submission: own ? { state: own.state, submitted_at: own.submittedAt } : null,
+      },
+      versionId: String(version.id),
+      whatsNew: Object.fromEntries(related("appStoreVersionLocalizations").map((x) => [String(x.attributes?.locale), x.attributes?.whatsNew ?? null])),
+      own,
+      draft,
+    };
+  }
+
+  /** Puts the version into a submission (the open draft, or a new one) and sends it. */
+  async submitVersion(appId: string, versionId: string, draft: Submission | null): Promise<void> {
+    const submissionId = draft?.id ?? String(
+      (await this.json("POST", "/v1/reviewSubmissions", {
+        data: { type: "reviewSubmissions", attributes: { platform: "IOS" }, relationships: { app: { data: { type: "apps", id: appId } } } },
+      }))?.data?.id,
+    );
+    let added: string | null = null;
+    if (!draft?.items.some((item) => item.versionId === versionId)) {
+      const item = await this.json("POST", "/v1/reviewSubmissionItems", {
+        data: {
+          type: "reviewSubmissionItems",
+          relationships: {
+            reviewSubmission: { data: { type: "reviewSubmissions", id: submissionId } },
+            appStoreVersion: { data: { type: "appStoreVersions", id: versionId } },
+          },
+        },
+      });
+      added = String(item?.data?.id);
+    }
+    try {
+      await this.json("PATCH", `/v1/reviewSubmissions/${encodeURIComponent(submissionId)}`, {
+        data: { type: "reviewSubmissions", id: submissionId, attributes: { submitted: true } },
+      });
+    } catch (err) {
+      // A clear refusal: take the version out of the draft again, so its texts stay editable. After an
+      // outage it may have been sent, so nothing is touched; the next call reads where it stands.
+      if (added && err instanceof GitdexError && (err.code === "INVALID_STATE" || err.code === "FORBIDDEN")) {
+        await this.send("DELETE", `/v1/reviewSubmissionItems/${encodeURIComponent(added)}`).catch(() => null);
+      }
+      throw err;
+    }
+  }
+
+  async cancelSubmission(submissionId: string): Promise<void> {
+    await this.json("PATCH", `/v1/reviewSubmissions/${encodeURIComponent(submissionId)}`, {
+      data: { type: "reviewSubmissions", id: submissionId, attributes: { canceled: true } },
+    });
   }
 
   // ---- subscriptions --------------------------------------------------------

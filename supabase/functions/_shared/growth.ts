@@ -97,7 +97,7 @@ function number(v: Validator, field: string, opts: { min: number; max: number; r
 
 const keyBinding = (userId: string) => `${userId}:${STORE}`;
 
-async function storeFor(ctx: Ctx, actor: Actor): Promise<AppStore> {
+export async function storeFor(ctx: Ctx, actor: Actor): Promise<AppStore> {
   const d = deps(ctx);
   const row = await one<{ issuer_id: string; key_id: string; vendor_number: string | null; private_key_enc: string }>(
     ctx.db,
@@ -218,7 +218,7 @@ function publicApp(app: AppRow) {
 
 function describeMandate(m: Mandate): string {
   const parts: string[] = [];
-  parts.push(m.allow_listing ? "may change the store listing text" : "may NOT change the store listing");
+  parts.push(m.allow_listing ? "may change the store listing text and submit versions to App Review" : "may NOT change the store listing or submit versions to App Review");
   if (m.allow_price) {
     const range = m.price_min !== null || m.price_max !== null
       ? ` between ${m.price_min ?? "any"} and ${m.price_max ?? "any"} USD`
@@ -448,6 +448,10 @@ export async function getStatus(ctx: Ctx, input: unknown) {
 
   const info = await store.getApp(app.store_app_id);
   const listing = await store.getListing(app.store_app_id, locale ?? info.primary_locale);
+  // Beside the rest, not instead of it: a key without access to submissions still gets the numbers.
+  const review = await store.reviewRefs(app.store_app_id).then((refs) => refs.review, (err) => ({
+    unavailable: err instanceof GitdexError ? err.message : "App Review status could not be read.",
+  }));
   const subscriptions = await store.listSubscriptions(app.store_app_id);
   const day = isoDay(today(ctx));
   const priced = [];
@@ -468,6 +472,7 @@ export async function getStatus(ctx: Ctx, input: unknown) {
     app: publicApp(app),
     sales,
     listing,
+    review,
     subscriptions: priced,
     links: (links as { slug: string }[]).map((link) => ({ ...link, url: `${ctx.baseUrl}/go/${link.slug}` })),
   };
@@ -485,13 +490,13 @@ function authorization(app: AppRow): string {
 }
 
 /** The preview of a change the mandate covers. Message and recovery must give the same answer about who confirms. */
-function changePreview(app: AppRow, details: Record<string, unknown>): GitdexError {
+export function changePreview(app: AppRow, details: Record<string, unknown>, autoAdvice?: string): GitdexError {
   return new GitdexError(
     "CONFIRMATION_REQUIRED",
     authorization(app),
     details,
     app.mandate.autonomy === "auto"
-      ? "Check details.preview. If the app's numbers support the change, retry with confirmed=true and the same idempotency_key, and report it to the owner afterwards. If you are not sure, or the owner asked to see this one first, show them the preview and wait."
+      ? autoAdvice ?? "Check details.preview. If the app's numbers support the change, retry with confirmed=true and the same idempotency_key, and report it to the owner afterwards. If you are not sure, or the owner asked to see this one first, show them the preview and wait."
       : undefined,
   );
 }
@@ -499,12 +504,12 @@ function changePreview(app: AppRow, details: Record<string, unknown>): GitdexErr
 export async function recordChange(
   ctx: Ctx,
   app: AppRow,
-  change: { kind: string; summary: string; reason: string | null; before: unknown; after: unknown; status: string; measureDays: number; reverts?: string },
+  change: { kind: string; summary: string; reason: string | null; before: unknown; after: unknown; status: string; measureDays: number | null; reverts?: string },
 ): Promise<string> {
   const inserted = await ctx.db.query(
     `insert into growth_changes (app_id, user_id, kind, summary, reason, before, after, status, reverts_change_id, measure_after, client_id)
      values ($1::text, $2::uuid, $3::text, $4::text, $5::text, $6::text::jsonb, $7::text::jsonb, $8::text, $9::text,
-       now() + ($10::int || ' days')::interval, $11::text) returning id`,
+       now() + make_interval(days => $10::int), $11::text) returning id`,
     [
       app.id,
       app.user_id,
@@ -815,6 +820,9 @@ export async function rollbackChange(ctx: Ctx, input: unknown, opts: WriteOption
   }
   if (change.kind === "release") {
     throw new GitdexError("INVALID_STATE", "A release of the app was made outside GitDex and cannot be undone here. Ship a new version and record it with growth_record_release.");
+  }
+  if (change.kind === "review") {
+    throw new GitdexError("INVALID_STATE", "A submission is taken back with growth_cancel_review while the review is running, and a cancelled one is submitted again with growth_submit_for_review.");
   }
   if (change.status === "rolled_back") throw new GitdexError("INVALID_STATE", "This change was already undone.");
   const app = await loadApp(ctx, actor, change.app_id);

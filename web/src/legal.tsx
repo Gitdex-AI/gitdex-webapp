@@ -58,7 +58,7 @@ export const PrivacyPage: FC<{ ctx: PageCtx }> = ({ ctx }) => (
           <b>Growth tools.</b> If you choose to use them, we store the App Store Connect key you enter on your account
           page, encrypted, and use it only to make the calls to Apple that you or your AI client ask for, on the apps you
           connected. For those apps we store daily download, purchase and proceeds numbers read from Apple, the changes
-          made to the listing and prices with what they replaced, the steps written for you, and visit counts of the
+          made to the listing and prices with what they replaced, the versions submitted to App Review, the steps written for you, and visit counts of the
           tracked links you create. None of this is public. Deleting the key or disconnecting an app on your account page
           removes it. If you also link a Google account, we ask Google only for read-only access to Search Console and
           Google Analytics, store the resulting grant encrypted, and use it only to read the statistics of the sites you

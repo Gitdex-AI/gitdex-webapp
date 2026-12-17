@@ -36,6 +36,11 @@ interface Fake {
     prices: { id: string; point: string; startDate: string | null; preserved: boolean }[];
     refusePatchOf: string | null;
     rejectKey: boolean;
+    /** App Review: state of the version in preparation, its build, and the submission that is open. */
+    nextState: string;
+    build: { version: string; processingState: string; expired: boolean } | null;
+    submission: { state: string; items: { id: string; version: string | null }[] } | null;
+    refuseSubmit: boolean;
   };
 }
 
@@ -55,6 +60,10 @@ async function createFake(): Promise<Fake> {
     prices: [{ id: "price-1", point: "pp-299", startDate: null, preserved: false }],
     refusePatchOf: null,
     rejectKey: false,
+    nextState: "PREPARE_FOR_SUBMISSION",
+    build: { version: "110", processingState: "VALID", expired: false },
+    submission: null,
+    refuseSubmit: false,
   };
   let editable = false;
   const calls: Fake["calls"] = [];
@@ -120,12 +129,13 @@ async function createFake(): Promise<Fake> {
       return json({ data: infos, included });
     }
     if (pathname === `/v1/apps/${APP_ID}/appStoreVersions`) {
-      const versions = [{ type: "appStoreVersions", id: "v-live", attributes: { versionString: state.liveVersion, appVersionState: "READY_FOR_DISTRIBUTION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-live" }] } } }];
+      const versions: any[] = [{ type: "appStoreVersions", id: "v-live", attributes: { versionString: state.liveVersion, appVersionState: "READY_FOR_DISTRIBUTION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-live" }] } } }];
       const loc = (id: string) => ({ type: "appStoreVersionLocalizations", id, attributes: { locale: "en-US", keywords: state.keywords, description: state.description, promotionalText: id === "vl-new" ? state.promoNext : state.promo, whatsNew: state.whatsNew } });
-      const included = [loc("vl-live")];
+      const included: any[] = [loc("vl-live")];
       if (editable) {
-        versions.push({ type: "appStoreVersions", id: "v-new", attributes: { versionString: state.nextVersion, appVersionState: "PREPARE_FOR_SUBMISSION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-new" }] } } });
+        versions.push({ type: "appStoreVersions", id: "v-new", attributes: { versionString: state.nextVersion, appVersionState: state.nextState, releaseType: "AFTER_APPROVAL" }, relationships: { build: { data: state.build && { type: "builds", id: "b-new" } }, appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-new" }] } } });
         included.push(loc("vl-new"));
+        if (state.build) included.push({ type: "builds", id: "b-new", attributes: state.build });
       }
       return json({ data: versions, included });
     }
@@ -141,6 +151,44 @@ async function createFake(): Promise<Fake> {
       if (a.description !== undefined) state.description = a.description;
       if (a.whatsNew !== undefined) state.whatsNew = a.whatsNew;
       if (a.promotionalText !== undefined) state[pathname.endsWith("/vl-new") ? "promoNext" : "promo"] = a.promotionalText;
+      return json({ data: body.data });
+    }
+    if (pathname === "/v1/reviewSubmissions" && method === "GET") {
+      const open = state.submission && searchParams.get("filter[state]")!.split(",").includes(state.submission.state);
+      return json({ data: open ? [{ type: "reviewSubmissions", id: "rs-1", attributes: { state: state.submission!.state, submittedDate: null } }] : [] });
+    }
+    if (pathname === "/v1/reviewSubmissions/rs-1/items") {
+      return json({
+        data: state.submission!.items.map((item) => ({ type: "reviewSubmissionItems", id: item.id, attributes: { state: "READY_FOR_REVIEW" }, relationships: { appStoreVersion: { data: item.version && { type: "appStoreVersions", id: item.version } } } })),
+      });
+    }
+    if (pathname === "/v1/reviewSubmissions" && method === "POST") {
+      assert.deepEqual([body.data.attributes.platform, body.data.relationships.app.data.id], ["IOS", APP_ID]);
+      state.submission = { state: "READY_FOR_REVIEW", items: [] };
+      return json({ data: { type: "reviewSubmissions", id: "rs-1" } }, 201);
+    }
+    if (pathname === "/v1/reviewSubmissionItems" && method === "POST") {
+      state.submission!.items.push({ id: "rsi-1", version: body.data.relationships.appStoreVersion.data.id });
+      state.nextState = "READY_FOR_REVIEW";
+      return json({ data: { type: "reviewSubmissionItems", id: "rsi-1" } }, 201);
+    }
+    if (pathname === "/v1/reviewSubmissionItems/rsi-1" && method === "DELETE") {
+      state.submission!.items = state.submission!.items.filter((item) => item.id !== "rsi-1");
+      state.nextState = "PREPARE_FOR_SUBMISSION";
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === "/v1/reviewSubmissions/rs-1" && method === "PATCH") {
+      if (body.data.attributes.submitted) {
+        if (state.refuseSubmit) {
+          const missing = { "/v1/appStoreVersions/v-new": [{ status: "409", detail: "An export compliance answer is required." }] };
+          return json({ errors: [{ status: "409", detail: "The version is not in a valid state.", meta: { associatedErrors: missing } }] }, 409);
+        }
+        state.nextState = state.submission!.state = "WAITING_FOR_REVIEW";
+      } else {
+        assert.equal(body.data.attributes.canceled, true);
+        state.submission = null;
+        state.nextState = "DEVELOPER_REJECTED";
+      }
       return json({ data: body.data });
     }
     if (pathname === `/v1/apps/${APP_ID}/subscriptionGroups`) {
@@ -437,6 +485,73 @@ describe("growth endpoint", () => {
     await h.db.query(`delete from growth_changes where id = any($1::text[]) or reverts_change_id = $2`, [[both.data.change_id, next.data.change_id], next.data.change_id]);
   });
 
+  test("a version is submitted to App Review and taken back, with the build the caller named", async () => {
+    const reason = "Texts are final and the build is tested.";
+    const submit = (args: Record<string, unknown> = {}, as?: string) =>
+      grow("growth_submit_for_review", { app_id: appId, version: "1.3.0", build: "110", reason, idempotency_key: newKey(), ...args }, as);
+    const sent = () => fake.calls.filter((c) => c.method !== "GET" && c.path.startsWith("/v1/reviewSubmission")).length;
+
+    const status = (await grow("growth_get_status", { app_id: appId, days: 1 })).data.review;
+    assert.deepEqual([status.version, status.state, status.build.number, status.release_type, status.submission], ["1.3.0", "PREPARE_FOR_SUBMISSION", "110", "AFTER_APPROVAL", null]);
+
+    const key = newKey();
+    const preview = await submit({ idempotency_key: key });
+    assert.equal(preview.data.error.code, "CONFIRMATION_REQUIRED");
+    assert.match(preview.data.error.recovery, /Do not set confirmed=true on your own/);
+    const shown = preview.data.error.details.preview;
+    assert.deepEqual([shown.version, shown.replaces, shown.build.number, shown.whats_new], ["1.3.0", "1.2.2", "110", { "en-US": "Faster map." }]);
+    assert.match(shown.release, /released to users automatically/);
+
+    // Nothing is sent for another account, another version or build, a build that is not ready, or a draft with other things in it.
+    assert.equal((await submit({ confirmed: true }, "bob-oauth")).data.error.code, "NOT_FOUND");
+    assert.equal((await submit({ confirmed: true, build: "109" })).data.error.details.fields[0].field, "build");
+    assert.equal((await submit({ confirmed: true, version: "1.2.2" })).data.error.details.fields[0].field, "version");
+    fake.state.build!.processingState = "PROCESSING";
+    assert.equal((await submit({ confirmed: true })).data.error.code, "INVALID_STATE");
+    fake.state.build!.processingState = "VALID";
+    fake.state.submission = { state: "READY_FOR_REVIEW", items: [{ id: "rsi-event", version: null }] };
+    assert.match((await submit({ confirmed: true })).data.error.message, /1 other item/);
+    fake.state.submission = null;
+    fake.state.nextState = "REJECTED";
+    assert.equal((await submit({ confirmed: true })).data.error.code, "INVALID_STATE");
+    fake.state.nextState = "PREPARE_FOR_SUBMISSION";
+    assert.equal(sent(), 0);
+
+    // Apple refuses: its reason is passed on, and the version is left as editable as before.
+    fake.state.refuseSubmit = true;
+    const refused = await submit({ confirmed: true });
+    assert.equal(refused.data.error.code, "INVALID_STATE");
+    assert.match(refused.data.error.message, /export compliance answer is required/);
+    assert.equal(fake.state.nextState, "PREPARE_FOR_SUBMISSION");
+    fake.state.refuseSubmit = false;
+
+    const done = await submit({ idempotency_key: key, confirmed: true });
+    assert.equal(done.data.status, "submitted");
+    assert.equal(fake.state.submission!.state, "WAITING_FOR_REVIEW");
+    const before = sent();
+    assert.equal((await submit({ idempotency_key: key, confirmed: true })).data.idempotent_replay, true);
+    assert.match((await submit({ confirmed: true })).data.error.message, /already with App Review/);
+    assert.equal(sent(), before);
+
+    // Logged, never due for measurement, and not undone by the general undo.
+    const log = (await grow("growth_list_changes", { app_id: appId })).data.items[0];
+    assert.deepEqual([log.kind, log.measure_after, log.after.build], ["review", null, "110"]);
+    const undo = await grow("growth_rollback_change", { change_id: log.id, reason: "Trying the general undo.", idempotency_key: newKey(), confirmed: true });
+    assert.match(undo.data.error.message, /growth_cancel_review/);
+
+    const cancelArgs = { app_id: appId, version: "1.3.0", reason: "A crash turned up in the submitted build.", idempotency_key: newKey() };
+    const cancelPreview = await grow("growth_cancel_review", cancelArgs);
+    assert.equal(cancelPreview.data.error.code, "CONFIRMATION_REQUIRED");
+    assert.equal(fake.state.submission!.state, "WAITING_FOR_REVIEW");
+    const cancelled = await grow("growth_cancel_review", { ...cancelArgs, confirmed: true });
+    assert.equal(cancelled.data.status, "cancelling");
+    assert.equal((await grow("growth_cancel_review", { ...cancelArgs, confirmed: true })).data.idempotent_replay, true);
+    assert.equal((await grow("growth_cancel_review", { ...cancelArgs, idempotency_key: newKey(), confirmed: true })).data.error.code, "INVALID_STATE");
+
+    fake.state.nextState = "PREPARE_FOR_SUBMISSION";
+    await h.db.query(`delete from growth_changes where kind = 'review'`);
+  });
+
   test("a price change stays inside the owner's range and the app's own subscriptions", async () => {
     const base = { app_id: appId, subscription_id: "sub-month", reason: "Two payers at 2.99; test whether 4.99 holds conversion." };
     const outside = await grow("growth_set_subscription_price", { ...base, price: 9.99, idempotency_key: newKey(), confirmed: true });
@@ -474,6 +589,8 @@ describe("growth endpoint", () => {
     assert.equal(listing.data.error.code, "FORBIDDEN");
     const price = await grow("growth_set_subscription_price", { app_id: appId, subscription_id: "sub-month", price: 4.99, reason: "Trying the higher price again.", idempotency_key: newKey(), confirmed: true });
     assert.equal(price.data.error.code, "FORBIDDEN");
+    const review = { app_id: appId, version: "1.3.0", build: "110", reason: "Trying to submit without permission.", idempotency_key: newKey() };
+    assert.equal((await grow("growth_submit_for_review", { ...review, confirmed: true })).data.error.code, "FORBIDDEN");
 
     await h.db.query(`update growth_apps set mandate = mandate || '{"allow_listing": true, "autonomy": "auto"}'::jsonb where id = $1`, [appId]);
     const preview = await grow("growth_update_listing", { app_id: appId, promotional_text: "Another line.", reason: "Trying a second seasonal line.", idempotency_key: newKey() });
@@ -481,11 +598,14 @@ describe("growth endpoint", () => {
     // The advice follows the mandate too, and does not ask for an approval the owner already gave.
     assert.match(preview.data.error.recovery, /retry with confirmed=true/);
     assert.doesNotMatch(preview.data.error.recovery, /on your own|explicit approval/);
+    const autoReview = await grow("growth_submit_for_review", review);
+    assert.match(autoReview.data.error.message, /without being asked each time/);
+    assert.match(autoReview.data.error.recovery, /version and build the owner wants out/);
 
     // Who confirms is the mandate's decision only for changes inside it; connecting always needs the owner.
     const tools = (await h.mcp("tools/list", {}, { as: "alice", grow: true })).body.result.tools;
     const confirmed = (name: string) => tools.find((t: any) => t.name === name).inputSchema.properties.confirmed.description;
-    for (const name of ["growth_update_listing", "growth_set_subscription_price", "growth_rollback_change"]) assert.match(confirmed(name), /with 'auto', you may set it/);
+    for (const name of ["growth_update_listing", "growth_set_subscription_price", "growth_rollback_change", "growth_submit_for_review", "growth_cancel_review"]) assert.match(confirmed(name), /with 'auto', you may set it/);
     for (const name of ["growth_connect_app", "growth_connect_site"]) assert.match(confirmed(name), /Never set it on your own initiative/);
   });
 

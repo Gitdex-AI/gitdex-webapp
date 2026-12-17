@@ -40,6 +40,7 @@ import {
   setSubscriptionPrice,
   updateListing,
 } from "./growth.ts";
+import { cancelReview, submitForReview } from "./growth_review.ts";
 import {
   connectSite,
   deleteGoogle,
@@ -1027,7 +1028,7 @@ export const OPERATIONS: Operation[] = [
     name: "growth_connect_app",
     title: "Put an app under management",
     description:
-      "Connect one of the owner's App Store apps so this client can work on it. USE WHEN the owner asks you to promote or grow a specific app of theirs. NEEDS the app's App Store address or numeric Apple ID, a store key already stored by the owner, and the owner's choice of limits (the mandate): may you change the listing, may you change prices and in which USD range, and must you ask before each change (autonomy 'ask', the default) or may you act inside those limits without asking ('auto'). Ask the owner for each of these; do not pick them yourself. SIDE EFFECT: from then on the tools on this endpoint can change that app in the store, inside the mandate. REQUIRES sign-in. FLOW: call WITHOUT confirmed to get the preview, read it to the owner word for word, then call with confirmed=true and the same idempotency_key only after they approve in their own words; this confirmation is never yours to give, whatever the mandate says. Recovery: INVALID_STATE without a stored key means the owner must add one at /account; CONFLICT means the app is already connected (details.app_id).",
+      "Connect one of the owner's App Store apps so this client can work on it. USE WHEN the owner asks you to promote or grow a specific app of theirs. NEEDS the app's App Store address or numeric Apple ID, a store key already stored by the owner, and the owner's choice of limits (the mandate): may you change the listing and submit versions to App Review, may you change prices and in which USD range, and must you ask before each change (autonomy 'ask', the default) or may you act inside those limits without asking ('auto'). Ask the owner for each of these; do not pick them yourself. SIDE EFFECT: from then on the tools on this endpoint can change that app in the store, inside the mandate. REQUIRES sign-in. FLOW: call WITHOUT confirmed to get the preview, read it to the owner word for word, then call with confirmed=true and the same idempotency_key only after they approve in their own words; this confirmation is never yours to give, whatever the mandate says. Recovery: INVALID_STATE without a stored key means the owner must add one at /account; CONFLICT means the app is already connected (details.app_id).",
     access: "user",
     kind: "write",
     confirm: true,
@@ -1040,7 +1041,7 @@ export const OPERATIONS: Operation[] = [
       app_store_id: str("Numeric Apple ID of the app, instead of the address."),
       software_id: str("Optional: the owner's own GitDex software record for this app (sw_...)."),
       autonomy: str("'ask' (default): show the owner every change first. 'auto': changes inside the mandate need no question.", { enum: ["ask", "auto"] }),
-      allow_listing: { type: "boolean", description: "May the client change the store listing text? Default true." },
+      allow_listing: { type: "boolean", description: "May the client change the store listing text and submit versions to App Review? Default true." },
       allow_price: { type: "boolean", description: "May the client change subscription prices? Default false." },
       price_min: { type: "number", description: "Lowest subscription price allowed, in USD. Required with allow_price and autonomy 'auto'." },
       price_max: { type: "number", description: "Highest subscription price allowed, in USD. Required with allow_price and autonomy 'auto'." },
@@ -1068,7 +1069,7 @@ export const OPERATIONS: Operation[] = [
     name: "growth_get_status",
     title: "Read the app's store numbers and listing",
     description:
-      "Read a connected app's numbers from the store: downloads, purchase units and developer proceeds per day (up to 30 days), the listing text of the live version and of the version in preparation side by side (listing.live and listing.editable, each with the fields the store accepts a change for right now), every subscription with its United States price, and visits to tracked links. USE BEFORE deciding any change and again to measure one. REQUIRES sign-in. No side effects in the store. Report numbers as returned: do not convert currencies, do not extrapolate a month from a few days without saying so, and say when the last two days may be incomplete. Recovery: sales.available=false means the owner has not stored a vendor number.",
+      "Read a connected app's numbers from the store: downloads, purchase units and developer proceeds per day (up to 30 days), the listing text of the live version and of the version in preparation side by side (listing.live and listing.editable, each with the fields the store accepts a change for right now), where the next version stands with App Review (review: version, build, how it is released, submission state), every subscription with its United States price, and visits to tracked links. USE BEFORE deciding any change and again to measure one. REQUIRES sign-in. No side effects in the store. Report numbers as returned: do not convert currencies, do not extrapolate a month from a few days without saying so, and say when the last two days may be incomplete. Recovery: sales.available=false means the owner has not stored a vendor number.",
     access: "user",
     kind: "read",
     confirm: false,
@@ -1141,6 +1142,53 @@ export const OPERATIONS: Operation[] = [
     },
     required: ["app_id", "subscription_id", "price", "reason"],
     run: (ctx, input, opts) => setSubscriptionPrice(ctx, input, opts),
+  },
+  {
+    name: "growth_submit_for_review",
+    title: "Submit a version to App Review",
+    description:
+      "Submit the iOS version in preparation, with the build attached to it, to Apple's App Review. USE WHEN the owner wants the version out, its texts are final and no open code task belongs in it (growth_list_tasks, assignee=code). NEEDS a mandate that allows store page changes, the version and the build number from growth_get_status (review); if either is different by now, nothing is sent. SIDE EFFECT: Apple reviews the version, its texts except promotional_text are locked meanwhile, and with release_type AFTER_APPROVAL it reaches all users as soon as it is approved; a released version cannot be taken back. Only the app version is submitted, not new subscriptions or in-app purchases. REQUIRES sign-in; the stored key needs the App Manager or Admin role. FLOW: call WITHOUT confirmed for the preview, then follow its instruction: with autonomy 'ask', show it to the owner and wait for their approval; with 'auto', you may confirm and must report it. Call again with confirmed=true and the same idempotency_key. Never answer for the owner about export compliance, privacy, age rating or content rights. Recovery: INVALID_STATE carries Apple's reason, such as missing screenshots or declarations: hand those to the owner; a rejected version is answered by the owner in App Store Connect. growth_cancel_review takes a submission back.",
+    access: "user",
+    kind: "write",
+    confirm: true,
+    byMandate: true,
+    idempotent: true,
+    mcp: true,
+    surface: "grow",
+    destructive: true,
+    publishes: true,
+    rest: { method: "POST", path: "/growth/apps/{app_id}/review" },
+    properties: {
+      app_id: str("Connected app ID (gap_...)."),
+      version: str("Version to submit, e.g. '1.4.1'.", { maxLength: 40 }),
+      build: str("Build number attached to it, e.g. '110'.", { maxLength: 40 }),
+      reason: str("Why it goes out now, in one or two sentences.", { maxLength: 300 }),
+    },
+    required: ["app_id", "version", "build", "reason"],
+    run: (ctx, input, opts) => submitForReview(ctx, input, opts),
+  },
+  {
+    name: "growth_cancel_review",
+    title: "Take a version back from App Review",
+    description:
+      "Take a version back from App Review before Apple has finished, so its texts or build can change. USE WHEN the owner asks, or a concrete problem with the submitted version turns up. NEEDS a mandate that allows store page changes and the version number. SIDE EFFECT: the version loses its place in the queue and is not released; anything else in the same submission is taken back too. REQUIRES sign-in. FLOW: call WITHOUT confirmed for the preview, follow its instruction (ask the owner, or with autonomy 'auto' confirm and report), then call with confirmed=true and the same idempotency_key. Recovery: INVALID_STATE = nothing is with App Review, or Apple has already decided.",
+    access: "user",
+    kind: "write",
+    confirm: true,
+    byMandate: true,
+    idempotent: true,
+    mcp: true,
+    surface: "grow",
+    destructive: true,
+    publishes: true,
+    rest: { method: "POST", path: "/growth/apps/{app_id}/review/cancel" },
+    properties: {
+      app_id: str("Connected app ID (gap_...)."),
+      version: str("Version to take back, e.g. '1.4.1'.", { maxLength: 40 }),
+      reason: str("What is wrong with it, or who asked.", { maxLength: 300 }),
+    },
+    required: ["app_id", "version", "reason"],
+    run: (ctx, input, opts) => cancelReview(ctx, input, opts),
   },
   {
     name: "growth_list_changes",
