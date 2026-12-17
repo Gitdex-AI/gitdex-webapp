@@ -33,28 +33,35 @@ export async function importSigningKey(pem: string): Promise<CryptoKey> {
   return await crypto.subtle.importKey("pkcs8", fromBase64(body), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
 }
 
-export interface Listing {
-  locale: string;
+/** The listing text of one version of the app. Every version has its own copy of every field. */
+export interface VersionListing {
+  version: string | null;
+  state: string | null;
   name: string | null;
   subtitle: string | null;
   keywords: string | null;
   description: string | null;
   promotional_text: string | null;
-  /** "What's New in This Version" of the version in preparation, or of the live one when there is none. */
+  /** "What's New in This Version". */
   whats_new: string | null;
-  live_version: string | null;
-  /** A version still being prepared, the only place keywords, description and whats_new can change. */
-  editable_version: string | null;
-  /** Fields the store accepts a change for right now. */
+  /** Fields the store accepts a change for on this version right now. */
   editable_fields: string[];
 }
+
+export interface Listing {
+  locale: string;
+  /** What visitors of the store page see today. */
+  live: VersionListing | null;
+  /** The version still being prepared; its text replaces the live text when it is released. */
+  editable: VersionListing | null;
+}
+
+export type VersionSlot = "live" | "editable";
 
 interface ListingRefs {
   listing: Listing;
   infoLocalizationId: string | null;
-  infoEditable: boolean;
-  liveLocalizationId: string | null;
-  editableLocalizationId: string | null;
+  versionLocalizationId: Record<VersionSlot, string | null>;
 }
 
 export interface SubscriptionInfo {
@@ -196,40 +203,44 @@ export class AppStore {
     const stateOf = (x: Json): string => String(x?.attributes?.appVersionState ?? x?.attributes?.appStoreState ?? x?.attributes?.state ?? "");
 
     const infoList: Json[] = infos?.data ?? [];
-    const editableInfo = infoList.find((x) => EDITABLE_STATES.includes(stateOf(x)));
-    const info = editableInfo ?? infoList.find((x) => LIVE_STATES.includes(stateOf(x))) ?? infoList[0] ?? null;
-    const infoLocalization = info ? pick(infos, info, "appInfoLocalizations", "appInfoLocalizations") : null;
+    const liveInfo = infoList.find((x) => LIVE_STATES.includes(stateOf(x))) ?? null;
+    const editableInfo = infoList.find((x) => EDITABLE_STATES.includes(stateOf(x))) ?? null;
+    const infoText = (info: Json | null) => (info ? pick(infos, info, "appInfoLocalizations", "appInfoLocalizations") : null);
+    const liveInfoLoc = infoText(liveInfo);
+    const editableInfoLoc = infoText(editableInfo);
 
     const versionList: Json[] = versions?.data ?? [];
     const live = versionList.find((x) => LIVE_STATES.includes(stateOf(x))) ?? null;
     const editable = versionList.find((x) => EDITABLE_STATES.includes(stateOf(x))) ?? null;
-    const liveLoc = live ? pick(versions, live, "appStoreVersionLocalizations", "appStoreVersionLocalizations") : null;
-    const editableLoc = editable ? pick(versions, editable, "appStoreVersionLocalizations", "appStoreVersionLocalizations") : null;
-    // What a visitor sees today comes from the live version; a version in preparation shows what is queued.
-    const shown = liveLoc ?? editableLoc;
+    const versionText = (version: Json | null) => (version ? pick(versions, version, "appStoreVersionLocalizations", "appStoreVersionLocalizations") : null);
+    const liveLoc = versionText(live);
+    const editableLoc = versionText(editable);
 
-    const editableFields: string[] = [];
-    if (infoLocalization && editableInfo) editableFields.push("name", "subtitle");
-    if (editableLoc) editableFields.push("keywords", "description", "whats_new");
-    if (liveLoc || editableLoc) editableFields.push("promotional_text");
+    const texts = (version: Json | null, info: Json | null, loc: Json | null, editableFields: string[]): VersionListing => ({
+      version: version?.attributes?.versionString ?? null,
+      state: version ? stateOf(version) || null : null,
+      name: info?.attributes?.name ?? null,
+      subtitle: info?.attributes?.subtitle ?? null,
+      keywords: loc?.attributes?.keywords ?? null,
+      description: loc?.attributes?.description ?? null,
+      promotional_text: loc?.attributes?.promotionalText ?? null,
+      whats_new: loc?.attributes?.whatsNew ?? null,
+      editable_fields: editableFields,
+    });
 
     return {
       listing: {
         locale,
-        name: infoLocalization?.attributes?.name ?? null,
-        subtitle: infoLocalization?.attributes?.subtitle ?? null,
-        keywords: (editableLoc ?? shown)?.attributes?.keywords ?? null,
-        description: (editableLoc ?? shown)?.attributes?.description ?? null,
-        promotional_text: shown?.attributes?.promotionalText ?? null,
-        whats_new: (editableLoc ?? shown)?.attributes?.whatsNew ?? null,
-        live_version: live?.attributes?.versionString ?? null,
-        editable_version: editable?.attributes?.versionString ?? null,
-        editable_fields: editableFields,
+        live: live || liveInfo ? texts(live, liveInfoLoc, liveLoc, liveLoc ? ["promotional_text"] : []) : null,
+        editable: editable || editableInfo
+          ? texts(editable, editableInfoLoc ?? liveInfoLoc, editableLoc, [
+            ...(editableInfoLoc ? ["name", "subtitle"] : []),
+            ...(editableLoc ? ["keywords", "description", "whats_new", "promotional_text"] : []),
+          ])
+          : null,
       },
-      infoLocalizationId: infoLocalization?.id ?? null,
-      infoEditable: Boolean(editableInfo),
-      liveLocalizationId: liveLoc?.id ?? null,
-      editableLocalizationId: editableLoc?.id ?? null,
+      infoLocalizationId: editableInfoLoc?.id ?? null,
+      versionLocalizationId: { live: liveLoc?.id ?? null, editable: editableLoc?.id ?? null },
     };
   }
 

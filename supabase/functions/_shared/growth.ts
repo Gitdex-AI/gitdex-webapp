@@ -12,7 +12,7 @@
 //     outside it is refused even with `confirmed`
 //   - every change keeps what it replaced, so it can be measured and undone
 
-import { AppStore, DOWNLOAD_TYPES, importSigningKey, type Listing, type SalesRow } from "./appstore.ts";
+import { AppStore, DOWNLOAD_TYPES, importSigningKey, type Listing, type SalesRow, type VersionSlot } from "./appstore.ts";
 import { type Actor, audit, type Ctx, type GrowthDeps, notify, paged, pageOf, requireActor } from "./common.ts";
 import { one, rows } from "./db.ts";
 import { GitdexError } from "./errors.ts";
@@ -512,70 +512,95 @@ export async function recordChange(
   return id;
 }
 
-/** Sends the changed listing fields to the store. Returns what went through; the store may refuse a later field. */
-async function applyListing(
-  store: AppStore,
-  app: AppRow,
-  locale: string,
-  wanted: Partial<Record<ListingField, string>>,
-): Promise<{ before: Partial<Record<ListingField, string | null>>; applied: Partial<Record<ListingField, string>>; refused: string | null; listing: Listing }> {
-  const refs = await store.listingRefs(app.store_app_id, locale);
-  const changed = LISTING_FIELDS.filter((field) => wanted[field] !== undefined && wanted[field] !== (refs.listing[field] ?? ""));
-  if (!changed.length) {
-    throw new GitdexError("VALIDATION_FAILED", "Nothing to change: every field already has this value in the store.", {
+/** Each version has its own text. promotional_text can go to the live version or to the one in preparation; the rest only to the latter. */
+function slotOf(field: ListingField, promoTarget: VersionSlot): VersionSlot {
+  return field === "promotional_text" ? promoTarget : "editable";
+}
+
+/** Without a choice promotional_text goes to the live page, or to the first version when nothing is live yet. */
+function promoTargetFor(listing: Listing, chosen: VersionSlot | null): VersionSlot {
+  return chosen ?? (listing.live || !listing.editable ? "live" : "editable");
+}
+
+/** Every wanted field that differs, with the version it is written to and the text that version has now. */
+function plannedChanges(listing: Listing, wanted: Partial<Record<ListingField, string>>, promoTarget: VersionSlot) {
+  const planned = LISTING_FIELDS.filter((field) => wanted[field] !== undefined).map((field) => {
+    const target = slotOf(field, promoTarget);
+    const version = listing[target];
+    return {
+      field,
+      target,
+      version: version?.version ?? null,
+      from: version?.[field] ?? null,
+      to: wanted[field]!,
+      editable_now: Boolean(version?.editable_fields.includes(field)),
+    };
+  }).filter((change) => change.to !== (change.from ?? ""));
+  if (!planned.length) {
+    throw new GitdexError("VALIDATION_FAILED", "Nothing to change: every field already has this value in the version it would be written to.", {
       fields: [{ field: "fields", issue: "no field differs from the current listing" }],
     });
   }
-  const blocked = changed.filter((field) => !refs.listing.editable_fields.includes(field));
+  return planned;
+}
+
+/** Sends the changed listing fields to the store. Returns what went through; the store may refuse a later field. */
+async function applyListing(store: AppStore, app: AppRow, locale: string, wanted: Partial<Record<ListingField, string>>, chosen: VersionSlot | null) {
+  const refs = await store.listingRefs(app.store_app_id, locale);
+  const planned = plannedChanges(refs.listing, wanted, promoTargetFor(refs.listing, chosen));
+  const blocked = planned.filter((change) => !change.editable_now);
   if (blocked.length) {
     throw new GitdexError(
       "INVALID_STATE",
-      `The store does not accept a change to ${blocked.join(", ")} right now. Name, subtitle, keywords, description and whats_new can only change on a version that is being prepared for submission; promotional_text can change at any time. The owner creates a new version in App Store Connect (or uploads an update) first.`,
-      { editable_fields: refs.listing.editable_fields, live_version: refs.listing.live_version, editable_version: refs.listing.editable_version },
+      `The store does not accept a change to ${blocked.map((c) => c.field).join(", ")} right now. Name, subtitle, keywords, description and whats_new can only change on a version that is being prepared for submission; promotional_text can change on the live version at any time and on a version in preparation. The owner creates a new version in App Store Connect (or uploads an update) first.`,
+      {
+        live: refs.listing.live ? { version: refs.listing.live.version, editable_fields: refs.listing.live.editable_fields } : null,
+        editable: refs.listing.editable ? { version: refs.listing.editable.version, editable_fields: refs.listing.editable.editable_fields } : null,
+      },
     );
   }
-  const before: Partial<Record<ListingField, string | null>> = {};
-  for (const field of changed) before[field] = refs.listing[field];
 
-  const steps: { type: string; id: string; fields: ListingField[]; attributes: Record<string, string> }[] = [];
-  const info = changed.filter((f) => f === "name" || f === "subtitle");
-  if (info.length) {
-    steps.push({ type: "appInfoLocalizations", id: refs.infoLocalizationId!, fields: info, attributes: Object.fromEntries(info.map((f) => [f, wanted[f]!])) });
-  }
-  const version = changed.filter((f) => f === "keywords" || f === "description" || f === "whats_new");
-  if (version.length) {
-    steps.push({
-      type: "appStoreVersionLocalizations",
-      id: refs.editableLocalizationId!,
-      fields: version,
-      attributes: Object.fromEntries(version.map((f) => [f === "whats_new" ? "whatsNew" : f, wanted[f]!])),
-    });
-  }
-  if (changed.includes("promotional_text")) {
-    const target = refs.liveLocalizationId ?? refs.editableLocalizationId!;
-    const same = steps.find((step) => step.type === "appStoreVersionLocalizations" && step.id === target);
-    if (same) {
-      same.fields.push("promotional_text");
-      same.attributes.promotionalText = wanted.promotional_text!;
-    } else {
-      steps.push({ type: "appStoreVersionLocalizations", id: target, fields: ["promotional_text"], attributes: { promotionalText: wanted.promotional_text! } });
-    }
+  const ATTRIBUTE: Record<ListingField, string> = {
+    name: "name",
+    subtitle: "subtitle",
+    keywords: "keywords",
+    description: "description",
+    promotional_text: "promotionalText",
+    whats_new: "whatsNew",
+  };
+  // One request per record in the store: app info, version in preparation, live version.
+  const steps: { type: string; id: string; changes: typeof planned }[] = [];
+  for (const change of planned) {
+    const isInfo = change.field === "name" || change.field === "subtitle";
+    const type = isInfo ? "appInfoLocalizations" : "appStoreVersionLocalizations";
+    const id = isInfo ? refs.infoLocalizationId! : refs.versionLocalizationId[change.target]!;
+    const step = steps.find((x) => x.type === type && x.id === id);
+    if (step) step.changes.push(change);
+    else steps.push({ type, id, changes: [change] });
   }
 
-  const applied: Partial<Record<ListingField, string>> = {};
+  const applied: typeof planned = [];
   let refused: string | null = null;
   for (const step of steps) {
     try {
-      await store.patch(step.type, step.id, step.attributes);
-      for (const field of step.fields) applied[field] = wanted[field]!;
+      await store.patch(step.type, step.id, Object.fromEntries(step.changes.map((c) => [ATTRIBUTE[c.field], c.to])));
+      applied.push(...step.changes);
     } catch (err) {
       // Nothing sent yet: the caller gets the store's own refusal and no change is recorded.
-      if (!Object.keys(applied).length) throw err;
+      if (!applied.length) throw err;
       refused = err instanceof GitdexError ? err.message : "The store refused the rest of the change.";
       break;
     }
   }
-  return { before, applied, refused, listing: refs.listing };
+  return {
+    refused,
+    fields: applied.map((c) => c.field),
+    /** For the change log: which version each field was written to, and what it replaced there. */
+    written: applied.map((c) => ({ field: c.field, target: c.target, version: c.version })),
+    before: Object.fromEntries(applied.map((c) => [c.field, c.from])),
+    after: Object.fromEntries(applied.map((c) => [c.field, c.to])),
+    summary: applied.map((c) => `${c.field} on ${c.version ?? "the version"} (${c.target === "live" ? "live" : "in preparation"})`).join(", "),
+  };
 }
 
 export async function updateListing(ctx: Ctx, input: unknown, opts: WriteOptions) {
@@ -592,6 +617,10 @@ export async function updateListing(ctx: Ctx, input: unknown, opts: WriteOptions
     if (value === null) v.fail(field, "must not be empty; leave the field out to keep it as it is");
     else wanted[field] = value;
   }
+  const chosen = v.oneOf("promotional_text_target", ["live", "editable"] as const);
+  if (chosen && wanted.promotional_text === undefined) {
+    v.fail("promotional_text_target", "only applies together with promotional_text; every other field goes to the version in preparation");
+  }
   if (!Object.keys(wanted).length) v.fail("fields", `send at least one of: ${LISTING_FIELDS.join(", ")}`);
   if (wanted.keywords && /,\s|\s,/.test(wanted.keywords)) {
     v.fail("keywords", "separate keywords with commas only, no spaces around them: the store counts every character toward the 100 limit");
@@ -606,18 +635,8 @@ export async function updateListing(ctx: Ctx, input: unknown, opts: WriteOptions
   const useLocale = locale ?? (await store.getApp(app.store_app_id)).primary_locale;
 
   if (!opts.confirmed) {
-    const refs = await store.listingRefs(app.store_app_id, useLocale);
-    const changes = LISTING_FIELDS.filter((f) => wanted[f] !== undefined && wanted[f] !== (refs.listing[f] ?? "")).map((f) => ({
-      field: f,
-      from: refs.listing[f],
-      to: wanted[f],
-      editable_now: refs.listing.editable_fields.includes(f),
-    }));
-    if (!changes.length) {
-      throw new GitdexError("VALIDATION_FAILED", "Nothing to change: every field already has this value in the store.", {
-        fields: [{ field: "fields", issue: "no field differs from the current listing" }],
-      });
-    }
+    const { listing } = await store.listingRefs(app.store_app_id, useLocale);
+    const changes = plannedChanges(listing, wanted, promoTargetFor(listing, chosen));
     throw new GitdexError("CONFIRMATION_REQUIRED", authorization(app), {
       preview: {
         app: app.name,
@@ -625,7 +644,7 @@ export async function updateListing(ctx: Ctx, input: unknown, opts: WriteOptions
         changes,
         reason,
         effect:
-          "promotional_text changes on the live page at once. name, subtitle, keywords, description and whats_new are saved on the version being prepared and reach the store when that version passes review.",
+          "Each change says which version it is written to. target live: promotional_text changes on the store page at once, and is replaced by the next version's own promotional_text when that is released. target editable: saved on the version in preparation and visible only once that version is released, so measure it from that day.",
         measured_after_days: measureDays,
         can_be_undone: "Yes, with growth_rollback_change, as long as the store still accepts the field.",
       },
@@ -633,22 +652,21 @@ export async function updateListing(ctx: Ctx, input: unknown, opts: WriteOptions
     });
   }
 
-  const result = await applyListing(store, app, useLocale, wanted);
-  const fields = Object.keys(result.applied);
-  const before = Object.fromEntries(fields.map((f) => [f, result.before[f as ListingField] ?? null]));
+  const result = await applyListing(store, app, useLocale, wanted, chosen);
   const changeId = await recordChange(ctx, app, {
     kind: "listing",
-    summary: `Listing (${useLocale}): ${fields.join(", ")}`,
+    summary: `Listing (${useLocale}): ${result.summary}`,
     reason,
-    before: { locale: useLocale, fields: before },
-    after: { locale: useLocale, fields: result.applied },
+    before: { locale: useLocale, fields: result.before },
+    after: { locale: useLocale, fields: result.after, written: result.written },
     status: result.refused ? "partial" : "applied",
     measureDays,
   });
   return {
     change_id: changeId,
     status: result.refused ? "partial" : "applied",
-    applied_fields: fields,
+    applied_fields: result.fields,
+    written: result.written,
     ...(result.refused ? { refused: result.refused, note: "Only the fields in applied_fields changed. Tell the owner which ones did not." } : {}),
     measure_after_days: measureDays,
   };
@@ -796,26 +814,46 @@ export async function rollbackChange(ctx: Ctx, input: unknown, opts: WriteOption
     const previous = (change.before.fields ?? {}) as Record<string, string | null>;
     const wanted: Partial<Record<ListingField, string>> = {};
     for (const field of LISTING_FIELDS) if (field in previous) wanted[field] = previous[field] ?? "";
+    // promotional_text and whats_new belong to the version they were written to. Once that version is
+    // replaced, writing the old text to another version would not be an undo.
+    const written = (change.after.written ?? []) as { field: ListingField; target: VersionSlot; version: string | null }[];
+    const { listing } = await store.listingRefs(app.store_app_id, locale);
+    let promoTarget: VersionSlot | null = null;
+    for (const entry of written.filter((x) => x.field === "promotional_text" || x.field === "whats_new")) {
+      const now = entry.field === "promotional_text" && listing.live?.version === entry.version
+        ? "live"
+        : listing.editable?.version === entry.version
+        ? "editable"
+        : null;
+      if (!now) {
+        throw new GitdexError(
+          "INVALID_STATE",
+          `${entry.field} was written to version ${entry.version ?? "?"}, where it can no longer be changed. Other versions have their own text: make a new change with growth_update_listing instead.`,
+          { written, live_version: listing.live?.version ?? null, editable_version: listing.editable?.version ?? null },
+        );
+      }
+      if (entry.field === "promotional_text") promoTarget = now;
+    }
     if (!opts.confirmed) {
+      const changes = plannedChanges(listing, wanted, promoTargetFor(listing, promoTarget));
       throw new GitdexError("CONFIRMATION_REQUIRED", authorization(app), {
-        preview: { app: app.name, undo_of: change.summary, locale, restores: previous, reason },
+        preview: { app: app.name, undo_of: change.summary, locale, restores: previous, changes, reason },
         user_prompt: `Put the listing of "${app.name}" back to what it was before this change?`,
       });
     }
-    const result = await applyListing(store, app, locale, wanted);
-    const fields = Object.keys(result.applied);
+    const result = await applyListing(store, app, locale, wanted, promoTarget);
     const id = await recordChange(ctx, app, {
       kind: "rollback",
       summary: `Undo: ${change.summary}`,
       reason,
-      before: { locale, fields: Object.fromEntries(fields.map((f) => [f, result.before[f as ListingField] ?? null])) },
-      after: { locale, fields: result.applied },
+      before: { locale, fields: result.before },
+      after: { locale, fields: result.after, written: result.written },
       status: result.refused ? "partial" : "applied",
       measureDays: 7,
       reverts: change.id,
     });
     if (!result.refused) await ctx.db.query(`update growth_changes set status = 'rolled_back' where id = $1::text`, [change.id]);
-    return { change_id: id, undone_change_id: change.id, status: result.refused ? "partial" : "applied", applied_fields: fields, ...(result.refused ? { refused: result.refused } : {}) };
+    return { change_id: id, undone_change_id: change.id, status: result.refused ? "partial" : "applied", applied_fields: result.fields, written: result.written, ...(result.refused ? { refused: result.refused } : {}) };
   }
 
   const subscriptionId = String(change.before.subscription_id ?? "");
@@ -960,7 +998,7 @@ export async function recordRelease(ctx: Ctx, input: unknown) {
   try {
     const store = await storeFor(ctx, actor);
     const info = await store.getApp(app.store_app_id);
-    live = (await store.getListing(app.store_app_id, info.primary_locale)).live_version;
+    live = (await store.getListing(app.store_app_id, info.primary_locale)).live?.version ?? null;
   } catch {
     live = null;
   }

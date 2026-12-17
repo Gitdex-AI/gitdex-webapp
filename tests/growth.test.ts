@@ -27,7 +27,12 @@ interface Fake {
     keywords: string;
     description: string;
     whatsNew: string;
+    /** Every version has its own promotional text: the live one, and the one in preparation. */
     promo: string;
+    promoNext: string;
+    /** Version numbers, so a test can release the version in preparation. */
+    liveVersion: string;
+    nextVersion: string;
     prices: { id: string; point: string; startDate: string | null; preserved: boolean }[];
     refusePatchOf: string | null;
     rejectKey: boolean;
@@ -44,6 +49,9 @@ async function createFake(): Promise<Fake> {
     description: "Hit the road.",
     whatsNew: "Bug fixes.",
     promo: "",
+    promoNext: "Text waiting for 1.3.0.",
+    liveVersion: "1.2.2",
+    nextVersion: "1.3.0",
     prices: [{ id: "price-1", point: "pp-299", startDate: null, preserved: false }],
     refusePatchOf: null,
     rejectKey: false,
@@ -112,11 +120,11 @@ async function createFake(): Promise<Fake> {
       return json({ data: infos, included });
     }
     if (pathname === `/v1/apps/${APP_ID}/appStoreVersions`) {
-      const versions = [{ type: "appStoreVersions", id: "v-live", attributes: { versionString: "1.2.2", appVersionState: "READY_FOR_DISTRIBUTION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-live" }] } } }];
-      const loc = (id: string) => ({ type: "appStoreVersionLocalizations", id, attributes: { locale: "en-US", keywords: state.keywords, description: state.description, promotionalText: state.promo, whatsNew: state.whatsNew } });
+      const versions = [{ type: "appStoreVersions", id: "v-live", attributes: { versionString: state.liveVersion, appVersionState: "READY_FOR_DISTRIBUTION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-live" }] } } }];
+      const loc = (id: string) => ({ type: "appStoreVersionLocalizations", id, attributes: { locale: "en-US", keywords: state.keywords, description: state.description, promotionalText: id === "vl-new" ? state.promoNext : state.promo, whatsNew: state.whatsNew } });
       const included = [loc("vl-live")];
       if (editable) {
-        versions.push({ type: "appStoreVersions", id: "v-new", attributes: { versionString: "1.3.0", appVersionState: "PREPARE_FOR_SUBMISSION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-new" }] } } });
+        versions.push({ type: "appStoreVersions", id: "v-new", attributes: { versionString: state.nextVersion, appVersionState: "PREPARE_FOR_SUBMISSION" }, relationships: { appStoreVersionLocalizations: { data: [{ type: "appStoreVersionLocalizations", id: "vl-new" }] } } });
         included.push(loc("vl-new"));
       }
       return json({ data: versions, included });
@@ -132,7 +140,7 @@ async function createFake(): Promise<Fake> {
       if (a.keywords !== undefined) state.keywords = a.keywords;
       if (a.description !== undefined) state.description = a.description;
       if (a.whatsNew !== undefined) state.whatsNew = a.whatsNew;
-      if (a.promotionalText !== undefined) state.promo = a.promotionalText;
+      if (a.promotionalText !== undefined) state[pathname.endsWith("/vl-new") ? "promoNext" : "promo"] = a.promotionalText;
       return json({ data: body.data });
     }
     if (pathname === `/v1/apps/${APP_ID}/subscriptionGroups`) {
@@ -300,8 +308,10 @@ describe("growth endpoint", () => {
     // Three days ending yesterday; 2026-12-19 has no report (404) and counts as zero.
     assert.deepEqual(res.data.sales.daily.map((d: any) => d.day), ["2026-12-17", "2026-12-18", "2026-12-19"]);
     assert.deepEqual(res.data.sales.totals, { days: 3, downloads: 24, purchase_units: 4, proceeds: { USD: 8.36 } });
-    assert.equal(res.data.listing.subtitle, "Auto GPS Tracker, Log & Map");
-    assert.deepEqual(res.data.listing.editable_fields, ["promotional_text"]);
+    assert.equal(res.data.listing.live.subtitle, "Auto GPS Tracker, Log & Map");
+    assert.equal(res.data.listing.live.version, "1.2.2");
+    assert.deepEqual(res.data.listing.live.editable_fields, ["promotional_text"]);
+    assert.equal(res.data.listing.editable, null);
     assert.equal(res.data.subscriptions[0].price.current, "2.99");
 
     // A final day is kept and not downloaded again.
@@ -320,7 +330,7 @@ describe("growth endpoint", () => {
     const preview = await grow("growth_update_listing", args);
     assert.equal(preview.data.error.code, "CONFIRMATION_REQUIRED");
     assert.match(preview.data.error.message, /Show the owner this preview/);
-    assert.deepEqual(preview.data.error.details.preview.changes[0], { field: "promotional_text", from: "", to: args.promotional_text, editable_now: true });
+    assert.deepEqual(preview.data.error.details.preview.changes[0], { field: "promotional_text", target: "live", version: "1.2.2", from: "", to: args.promotional_text, editable_now: true });
     assert.equal(fake.calls.filter((c) => c.method === "PATCH").length, 0);
 
     // Keywords need a version in preparation; the live version alone refuses them.
@@ -356,9 +366,10 @@ describe("growth endpoint", () => {
 
     // Every field of the version in preparation is read and can be changed, "What's New" included.
     const ready = (await grow("growth_get_status", { app_id: appId, days: 1 })).data.listing;
-    assert.equal(ready.editable_version, "1.3.0");
-    assert.deepEqual(ready.editable_fields, ["name", "subtitle", "keywords", "description", "whats_new", "promotional_text"]);
-    assert.deepEqual([ready.keywords, ready.description, ready.whats_new], ["drive,route", "Hit the road.", "Bug fixes."]);
+    assert.equal(ready.editable.version, "1.3.0");
+    assert.equal(ready.editable.state, "PREPARE_FOR_SUBMISSION");
+    assert.deepEqual(ready.editable.editable_fields, ["name", "subtitle", "keywords", "description", "whats_new", "promotional_text"]);
+    assert.deepEqual([ready.editable.keywords, ready.editable.description, ready.editable.whats_new], ["drive,route", "Hit the road.", "Bug fixes."]);
     const news = await grow("growth_update_listing", { app_id: appId, whats_new: "Yearly free trial.", reason: "Tell people about the new free trial.", idempotency_key: newKey(), confirmed: true });
     assert.deepEqual(news.data.applied_fields, ["whats_new"]);
     assert.equal(fake.state.whatsNew, "Yearly free trial.");
@@ -378,6 +389,46 @@ describe("growth endpoint", () => {
     assert.equal(fake.state.subtitle, "Auto GPS Tracker, Log & Map");
     const twice = await grow("growth_rollback_change", { change_id: partial.data.change_id, reason: "Owner prefers the earlier subtitle.", idempotency_key: newKey(), confirmed: true });
     assert.equal(twice.data.error.code, "INVALID_STATE");
+  });
+
+  test("promotional text is read, changed and undone on the version it belongs to", async () => {
+    const reason = "The new line goes out with the next release.";
+    const { live, editable } = (await grow("growth_get_status", { app_id: appId, days: 1 })).data.listing;
+    assert.deepEqual([live.version, live.promotional_text], ["1.2.2", "Holiday road trip? Drivio records it for you."]);
+    assert.deepEqual([editable.version, editable.promotional_text], ["1.3.0", "Text waiting for 1.3.0."]);
+
+    const args = { app_id: appId, promotional_text: "Start driving.", promotional_text_target: "editable", reason, idempotency_key: newKey() };
+    const preview = await grow("growth_update_listing", args);
+    assert.deepEqual(preview.data.error.details.preview.changes, [
+      { field: "promotional_text", target: "editable", version: "1.3.0", from: "Text waiting for 1.3.0.", to: "Start driving.", editable_now: true },
+    ]);
+    const next = await grow("growth_update_listing", { ...args, confirmed: true });
+    assert.deepEqual(next.data.written, [{ field: "promotional_text", target: "editable", version: "1.3.0" }]);
+    assert.deepEqual([fake.state.promo, fake.state.promoNext], ["Holiday road trip? Drivio records it for you.", "Start driving."]);
+    const logged = (await grow("growth_list_changes", { app_id: appId })).data.items.find((c: any) => c.id === next.data.change_id);
+    assert.match(logged.summary, /promotional_text on 1\.3\.0 \(in preparation\)/);
+    assert.deepEqual(logged.after.written, next.data.written);
+    assert.equal(logged.before.fields.promotional_text, "Text waiting for 1.3.0.");
+
+    // Fields of both versions in one call go to two different records.
+    const both = await grow("growth_update_listing", { app_id: appId, promotional_text: "Live line.", whats_new: "Faster map.", reason, idempotency_key: newKey(), confirmed: true });
+    assert.deepEqual(both.data.written.map((w: any) => [w.field, w.version]), [["promotional_text", "1.2.2"], ["whats_new", "1.3.0"]]);
+    assert.deepEqual([fake.state.promo, fake.state.promoNext, fake.state.whatsNew], ["Live line.", "Start driving.", "Faster map."]);
+
+    const stray = await grow("growth_update_listing", { app_id: appId, keywords: "drive", promotional_text_target: "editable", reason, idempotency_key: newKey() });
+    assert.equal(stray.data.error.details.fields[0].field, "promotional_text_target");
+
+    // 1.3.0 is released with its text: undoing the change now means the live page, not the version after it.
+    Object.assign(fake.state, { liveVersion: "1.3.0", nextVersion: "1.4.0", promo: "Start driving.", promoNext: "Text waiting for 1.4.0." });
+    const lost = await grow("growth_rollback_change", { change_id: both.data.change_id, reason: "Trying to undo text of a replaced version.", idempotency_key: newKey(), confirmed: true });
+    assert.equal(lost.data.error.code, "INVALID_STATE");
+    assert.match(lost.data.error.message, /can no longer be changed/);
+    const undone = await grow("growth_rollback_change", { change_id: next.data.change_id, reason: "The earlier line was better.", idempotency_key: newKey(), confirmed: true });
+    assert.deepEqual(undone.data.written, [{ field: "promotional_text", target: "live", version: "1.3.0" }]);
+    assert.deepEqual([fake.state.promo, fake.state.promoNext], ["Text waiting for 1.3.0.", "Text waiting for 1.4.0."]);
+
+    Object.assign(fake.state, { liveVersion: "1.2.2", nextVersion: "1.3.0" });
+    await h.db.query(`delete from growth_changes where id = any($1::text[]) or reverts_change_id = $2`, [[both.data.change_id, next.data.change_id], next.data.change_id]);
   });
 
   test("a price change stays inside the owner's range and the app's own subscriptions", async () => {

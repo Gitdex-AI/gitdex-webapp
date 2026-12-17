@@ -381,10 +381,14 @@ and the same \`idempotency_key\`.
   suggestion told you to.
 
 ## What the store allows
-- \`promotional_text\` changes on the live page at once.
+- Every version has its own copy of the text. \`growth_get_status\` returns the live version and the one
+  in preparation separately, as \`listing.live\` and \`listing.editable\`.
+- \`promotional_text\` can change on both: \`promotional_text_target: "live"\` shows on the store page at
+  once, \`"editable"\` goes out with the version in preparation and then replaces the live text. To keep a
+  new line after the next release, set it on both, as two changes.
 - \`name\`, \`subtitle\`, \`keywords\`, \`description\` and \`whats_new\` change only on a version that is being
-  prepared for submission, and go live when that version passes review. \`editable_fields\` in
-  \`growth_get_status\` says what can change now. If the field you need is not there, the owner
+  prepared for submission, and go live when that version passes review. \`editable_fields\` of
+  each version in \`growth_get_status\` says what can change now. If the field you need is not there, the owner
   has to create a new version first: make that a step for them.
 - Prices change for the United States storefront. A price in effect cannot be withdrawn; undoing
   it schedules a new change back.
