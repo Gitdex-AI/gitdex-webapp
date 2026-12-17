@@ -58,6 +58,8 @@ Authentication for writes: a Supabase session (web), an OAuth access token issue
 
 A developer stores their own App Store Connect team key on `/account` (browser session only, encrypted at rest, never returned), then lets their own AI client connect an app with a mandate they approve: may it change the listing, may it change prices and in which range, and must it ask before each change. Inside that mandate the client reads sales, changes listing text and United States subscription prices, undoes changes, hands the owner the steps only a person can do, and records what each change did. GitDex stores the state and makes the store calls; it runs no model and never acts on a schedule of its own, so the client proposes a scheduled task to the owner in its own app.
 
+The owner can also link a Google account (read-only Search Console and Analytics) and have the client link the app's website. The client then reads search queries, rankings, visitor channels and clicks through to the store, and records the changes it or the owner made to the site so they are measured too. GitDex never edits the site.
+
 Limits worth knowing: name, subtitle, keywords and description only change on a version being prepared for submission (the store's rule); prices change for the United States storefront only; an OAuth client authorized for `/mcp` can also call `/mcp/grow` for the same account, so the mandate, not the endpoint, is the boundary. Stage suggestions are rows in `growth_playbook`, maintained in the database by the operator and not part of this repository.
 
 ## Develop
@@ -87,7 +89,7 @@ supabase config push   # auth settings from supabase/config.toml
 npm run deploy:web     # Cloudflare Worker + static assets
 ```
 
-Function secrets: `GITDEX_BASE_URL`, `GITDEX_PROXY_SECRET`, and `GITDEX_GROWTH_KEY` to turn on `/mcp/grow` (`openssl rand -base64 32`; set once, stored store keys cannot be read with another value). Worker secret: `GITDEX_PROXY_SECRET` (same value). See `.env.example`.
+Function secrets: `GITDEX_BASE_URL`, `GITDEX_PROXY_SECRET`, `GITDEX_GOOGLE_CLIENT_ID` and `GITDEX_GOOGLE_CLIENT_SECRET` for the website tools (a Google OAuth web client with redirect URI `<site>/growth/google/callback` and only the `webmasters.readonly` and `analytics.readonly` scopes; Google must verify the consent screen before more than 100 accounts can link), and `GITDEX_GROWTH_KEY` to turn on `/mcp/grow` (`openssl rand -base64 32`; set once, stored store keys cannot be read with another value). Worker secret: `GITDEX_PROXY_SECRET` (same value). See `.env.example`.
 
 ### One-time setup still done by hand
 

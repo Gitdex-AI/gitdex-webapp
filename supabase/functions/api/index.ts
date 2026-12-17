@@ -1,7 +1,8 @@
 // Supabase Edge Function entry: REST (/api/v1/*) and MCP (/api/mcp) over the
 // shared GitDex application. No LLM is called anywhere in this function.
-// The only third party it calls is the App Store Connect API, for the growth
-// endpoint, with the key of the account that asked.
+// The only third parties it calls are the App Store Connect API and Google's
+// Search Console and Analytics APIs, for the growth endpoint, with the key or
+// read-only grant of the account that asked.
 
 import postgres from "npm:postgres@3.4.7";
 import type { VerifiedUser } from "../_shared/account.ts";
@@ -12,6 +13,8 @@ import { createJwtVerifier } from "../_shared/jwt.ts";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
 const GROWTH_KEY = Deno.env.get("GITDEX_GROWTH_KEY") ?? "";
+const GOOGLE_CLIENT_ID = Deno.env.get("GITDEX_GOOGLE_CLIENT_ID") ?? "";
+const GOOGLE_CLIENT_SECRET = Deno.env.get("GITDEX_GOOGLE_CLIENT_SECRET") ?? "";
 const BASE_URL = (Deno.env.get("GITDEX_BASE_URL") ?? "https://gitdex.ai").replace(/\/$/, "");
 
 // `prepare: false` keeps this compatible with Supabase's transaction pooler.
@@ -89,7 +92,14 @@ const app = createApp({
   authServer: `${SUPABASE_URL}/auth/v1`,
   proxySecret: Deno.env.get("GITDEX_PROXY_SECRET") ?? undefined,
   // The growth endpoint is on only when its encryption key is set (32 bytes, base64).
-  growth: GROWTH_KEY ? { secretKey: GROWTH_KEY, fetch: (url, init) => fetch(url, init) } : undefined,
+  growth: GROWTH_KEY
+    ? {
+      secretKey: GROWTH_KEY,
+      fetch: (url, init) => fetch(url, init),
+      // Search Console and Analytics are on only when a Google OAuth client is configured.
+      google: GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET ? { clientId: GOOGLE_CLIENT_ID, clientSecret: GOOGLE_CLIENT_SECRET } : undefined,
+    }
+    : undefined,
   onError: (err) => console.error("gitdex internal error", err),
 });
 

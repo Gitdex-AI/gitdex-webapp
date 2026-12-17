@@ -521,6 +521,7 @@ async function growthSection(): Promise<HTMLElement | null> {
               m.allow_listing ? S.growthMayListing : null,
               m.allow_price ? `${S.growthMayPrice} ${m.price_min ?? "?"}–${m.price_max ?? "?"} USD` : null,
               m.autonomy === "auto" ? S.growthAuto : S.growthAsk,
+              app.site ? app.site.url : null,
             ].filter(Boolean).join(" · ");
             return el(
               "li",
@@ -583,6 +584,55 @@ async function growthSection(): Promise<HTMLElement | null> {
     el("p", { class: "dialog-actions start" }, el("button", { class: "button small", type: "submit" }, S.growthKeySave), saved),
   );
 
+  // Google (read-only): search and visitor statistics of the owner's own site.
+  const google = await api("GET", "/growth/google");
+  const googleBox = el("div", {});
+  if (google.status === 200 && google.body?.enabled) {
+    const outcome = new URLSearchParams(location.search).get("google");
+    const message = outcome === "linked" ? S.growthGoogleLinked : outcome === "failed" ? S.growthGoogleFailed : outcome === "cancelled" ? S.growthGoogleCancelled : "";
+    const state = google.body;
+    const scopes = [state.search_console ? "Search Console" : null, state.analytics ? "Analytics" : null].filter(Boolean).join(" + ");
+    googleBox.append(
+      el("h3", {}, S.growthGoogle),
+      el("p", { class: "muted" }, S.growthGoogleIntro),
+      message ? el("p", { class: outcome === "linked" ? "muted" : "warn" }, message) : "",
+      el(
+        "p",
+        {},
+        state.connected ? el("span", {}, `${S.growthGoogleOn} ${scopes} `) : el("span", { class: "muted" }, `${S.growthGoogleOff} `),
+        el(
+          "button",
+          {
+            class: "button small",
+            type: "button",
+            click: async () => {
+              const res = await api("POST", "/growth/google/start", {});
+              // Only ever leave for Google's own consent screen.
+              if (res.status === 200 && String(res.body?.url).startsWith("https://accounts.google.com/")) location.href = res.body.url;
+            },
+          },
+          state.connected ? S.growthGoogleAgain : S.growthGoogleConnect,
+        ),
+        " ",
+        state.connected
+          ? el(
+            "button",
+            {
+              class: "button small danger",
+              type: "button",
+              click: async () => {
+                if (!confirm(S.growthGoogleRemoveConfirm)) return;
+                const res = await api("DELETE", "/growth/google");
+                if (res.status === 200) location.href = "/account";
+              },
+            },
+            S.growthGoogleRemove,
+          )
+          : "",
+      ),
+    );
+  }
+
   return section(
     S.growth,
     el("p", { class: "muted" }, S.growthIntro),
@@ -593,6 +643,7 @@ async function growthSection(): Promise<HTMLElement | null> {
     el("h3", {}, S.growthApps),
     el("p", { class: "muted" }, S.growthAppsIntro),
     appList,
+    googleBox,
   );
 }
 

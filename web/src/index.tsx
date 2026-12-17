@@ -190,6 +190,22 @@ app.all("/mcp", (c) => proxy(c, `${apiBase(c)}/mcp`));
 app.all("/mcp/public", (c) => proxy(c, `${apiBase(c)}/mcp/public`));
 app.all("/mcp/grow", (c) => proxy(c, `${apiBase(c)}/mcp/grow`));
 
+// Google sends the owner back here after the consent screen. The single-use state value,
+// not a session, ties the answer to the account that started it; the code never reaches the page.
+app.get("/growth/google/callback", async (c) => {
+  const code = c.req.query("code") ?? "";
+  const state = c.req.query("state") ?? "";
+  const back = (result: string) =>
+    new Response(null, { status: 302, headers: { location: `/account?google=${result}`, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  if (!code || !state) return back("cancelled");
+  const res = await fetch(`${apiBase(c)}/v1/growth/google/callback`, {
+    method: "POST",
+    headers: { ...proxyHeaders(c), "content-type": "application/json", "x-gitdex-client": "web-google" },
+    body: JSON.stringify({ code, state }),
+  });
+  return back(res.ok ? "linked" : "failed");
+});
+
 // Tracked link of the growth endpoint: count the visit, then send the visitor to the store.
 // The target is only ever an apps.apple.com address (checked by the database and again here).
 app.get("/go/:slug", async (c) => {
