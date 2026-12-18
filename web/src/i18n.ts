@@ -59,6 +59,12 @@ const en = {
   removeFilter: "Remove filter",
   sortAndFilters: "Sort & filters",
   homeTitle: "Find software, or publish what you need built",
+  homeGrowTitle: "Grow your own app",
+  homeGrowBody:
+    "If you make an app, GitDex Grow lets your own AI client promote it within limits you set: it reads your App Store numbers, proposes changes to the store page, and measures what each change did.",
+  homeGrowGoogle:
+    "You can also link a Google account. GitDex then reads, and never changes, your website's Google Search Console and Google Analytics statistics, so your AI client can see which searches and pages bring visitors to your app. The data is used for nothing else and is not sold or shared.",
+  homeGrowPrivacy: "How Google data is handled",
   authorLabel: "Author",
   authorIntro: "Records published on GitDex under this name. A display name is chosen by the user and proves no identity.",
   authorSoftware: "Software submitted",
@@ -310,6 +316,11 @@ const zh: Record<Key, string> = {
   removeFilter: "移除筛选",
   sortAndFilters: "排序与筛选",
   homeTitle: "找软件，或者发布你需要的软件",
+  homeGrowTitle: "推广你自己的 App",
+  homeGrowBody: "如果你是开发者，GitDex Grow 让你自己的 AI 客户端在你设定的范围内推广你的 App：读取 App Store 数据，提出商店页面的改动，并衡量每次改动的效果。",
+  homeGrowGoogle:
+    "你还可以关联 Google 账号。GitDex 只读取、不修改你网站的 Google Search Console 和 Google Analytics 统计数据，让你的 AI 客户端看到哪些搜索和页面为 App 带来访客。这些数据不作他用，也不会出售或分享。",
+  homeGrowPrivacy: "Google 数据如何处理",
   authorLabel: "作者",
   authorIntro: "以这个名称在 GitDex 发布的记录。显示名称由用户自行设置，不代表身份已核实。",
   authorSoftware: "提交的软件",

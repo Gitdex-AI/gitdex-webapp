@@ -7,7 +7,7 @@ import { Layout, type PageCtx, SUPPORT_EMAIL } from "./views.tsx";
 
 const OPERATOR = "Paworld Labs LLC";
 const CONTACT = SUPPORT_EMAIL;
-const PRIVACY_UPDATED = "December 16, 2026";
+const PRIVACY_UPDATED = "December 17, 2026";
 const TERMS_UPDATED = "November 16, 2026";
 
 const Contact: FC = () => <a href={`mailto:${CONTACT}`}>{CONTACT}</a>;
@@ -60,20 +60,65 @@ export const PrivacyPage: FC<{ ctx: PageCtx }> = ({ ctx }) => (
           connected. For those apps we store daily download, purchase and proceeds numbers read from Apple, the changes
           made to the listing and prices with what they replaced, the versions submitted to App Review, the steps written for you, and visit counts of the
           tracked links you create. None of this is public. Deleting the key or disconnecting an app on your account page
-          removes it. If you also link a Google account, we ask Google only for read-only access to Search Console and
-          Google Analytics, store the resulting grant encrypted, and use it only to read the statistics of the sites you
-          linked to your apps when you or your AI client ask. The statistics are returned to the AI client you
-          authorized, whose provider handles them under its own terms. We do not sell them, use them for advertising or
-          share them with anyone else. We do not store those statistics; we store which pages of
-          your site were changed and why. GitDex's use of information received from Google APIs adheres to the Google API
-          Services User Data Policy, including the Limited Use requirements. Removing the link on your account page
-          deletes the grant and asks Google to revoke it.
+          removes it. If you also link a Google account, see{" "}
+          <a href="#google-user-data">Google user data</a> below.
         </li>
         <li><b>Notification preferences</b> and the in-app notifications generated for you.</li>
       </ul>
       <p>
         We do not receive the conversations you have with your AI client. An AI client connected to GitDex sends us only the
         specific tool calls it makes, such as a search query or the fields of a record you approved.
+      </p>
+
+      <h2 id="google-user-data">Google user data</h2>
+      <p>
+        Linking a Google account is optional and separate from signing in with Google. It is used by one feature: the
+        growth tools, which let the AI client you authorized see how your app's own website performs, so it can suggest
+        improvements to that site.
+      </p>
+      <ul class="bullets">
+        <li>
+          <b>What we access.</b> Read-only access to Google Search Console (search queries, pages, clicks, impressions and
+          position of your sites) and to Google Analytics (visitor counts by channel and page, and clicks to your app's
+          store page). We cannot change anything in your Google account or on your site, and we request no other Google
+          data.
+        </li>
+        <li>
+          <b>How we use it.</b> Only to read the statistics of the sites you linked to one of your connected apps, at the
+          moment you or your AI client ask, and to return them to that client. We do not use Google user data for
+          advertising, do not sell it, and do not use it to develop, improve or train AI or machine-learning models.
+          GitDex runs no AI model.
+        </li>
+        <li>
+          <b>Who receives it.</b> The statistics are returned to the AI client you authorized, whose provider handles
+          them under its own terms. Our hosting providers, Supabase and Cloudflare, process the data on our behalf to
+          deliver the service. We do not share, transfer or disclose Google user data to anyone else.
+        </li>
+        <li>
+          <b>What we store.</b> The grant Google issues (a refresh token), and which Search Console site and Analytics
+          property you linked to an app. We do not keep copies of your Search Console or Analytics reports. The one
+          exception: when a change to a page of your site is recorded, the search query the page is meant to answer and
+          your site's impressions and average position for that query before the change are saved with the record, so
+          the change can be measured later.
+        </li>
+        <li>
+          <b>How we protect it.</b> All traffic uses HTTPS (TLS). The grant is encrypted at rest with AES-256-GCM, with a
+          key kept outside the database, and is bound to your account. It is never returned to a browser or an AI client
+          and never written to logs. Database tables holding this data are not readable with public or user credentials,
+          and every read is checked against the apps and sites your own account connected.
+        </li>
+        <li>
+          <b>Retention and deletion.</b> The grant is kept until you remove the link on your account page, which deletes
+          it and the site links at once and asks Google to revoke the access. You can also revoke it in your Google
+          account under third-party access. Recorded page changes are kept until you disconnect the app or delete your
+          account. To have anything else removed, email <Contact />.
+        </li>
+      </ul>
+      <p>
+        GitDex's use of information received from Google APIs adheres to the{" "}
+        <a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener noreferrer">
+          Google API Services User Data Policy
+        </a>, including the Limited Use requirements.
       </p>
 
       <h2>Cookies and local storage</h2>

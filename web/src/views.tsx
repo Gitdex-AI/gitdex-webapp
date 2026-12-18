@@ -571,6 +571,11 @@ export const HomePage: FC<{ ctx: PageCtx; stats: any; solved: any[]; requests: a
           </ol>
         </div>
       </section>
+      <section id="grow">
+        <h2>{t("homeGrowTitle")}</h2>
+        <p>{t("homeGrowBody")}</p>
+        <p>{t("homeGrowGoogle")} <a href="/privacy#google-user-data">{t("homeGrowPrivacy")}</a></p>
+      </section>
       <p class="notice">{t("noServerAi")}</p>
     </Layout>
   );
