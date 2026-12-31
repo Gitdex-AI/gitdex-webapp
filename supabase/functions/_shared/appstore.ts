@@ -107,6 +107,8 @@ export interface PriceInfo {
   territory: string;
   current: string | null;
   scheduled: { price: string; start_date: string }[];
+  /** Every price record the store holds for the storefront, as the store states them. */
+  records: { price: string; start_date: string | null; preserved: boolean }[];
 }
 
 export interface SalesRow {
@@ -421,21 +423,24 @@ export class AppStore {
     const points = new Map<string, string>(
       (body?.included ?? []).filter((x: Json) => x.type === "subscriptionPricePoints").map((x: Json) => [x.id, String(x.attributes?.customerPrice ?? "")]),
     );
-    const entries = (body?.data ?? [])
-      // A preserved price is what earlier subscribers keep paying, not what a new one is offered.
-      .filter((x: Json) => x.attributes?.preserved !== true)
+    type Entry = { start: string; price: string; preserved: boolean };
+    const entries: Entry[] = (body?.data ?? [])
       .map((x: Json) => ({
         start: (x.attributes?.startDate ?? "") as string,
         price: points.get(x.relationships?.subscriptionPricePoint?.data?.id) ?? "",
+        preserved: x.attributes?.preserved === true,
       }))
-      .filter((x: { price: string }) => x.price);
-    const inEffect = entries.filter((x: { start: string }) => !x.start || x.start <= today).sort((a: { start: string }, b: { start: string }) =>
-      a.start < b.start ? 1 : -1
-    );
+      .filter((x: Entry) => x.price)
+      .sort((a: Entry, b: Entry) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+    const inEffect = entries.filter((x) => !x.start || x.start <= today).reverse();
+    // A preserved price is what earlier subscribers keep paying. Once a change with that option is scheduled the
+    // store marks the price in effect as preserved too, and until the new one starts it is still what is sold.
+    const current = inEffect.find((x) => !x.preserved) ?? inEffect[0];
     return {
       territory,
-      current: inEffect[0]?.price ?? null,
-      scheduled: entries.filter((x: { start: string }) => x.start > today).map((x: { start: string; price: string }) => ({ price: x.price, start_date: x.start })),
+      current: current?.price ?? null,
+      scheduled: entries.filter((x) => x.start > today).map((x) => ({ price: x.price, start_date: x.start })),
+      records: entries.map((x) => ({ price: x.price, start_date: x.start || null, preserved: x.preserved })),
     };
   }
 
@@ -460,6 +465,11 @@ export class AppStore {
     return { id: null, nearest };
   }
 
+  /**
+   * Without a start date the store takes the price as the first one of a subscription, which it accepts only until the
+   * subscription is approved. A date it finds too early is refused with the first one it takes: that date is passed on
+   * as details.earliest_start_date.
+   */
   async createPrice(subscriptionId: string, pricePointId: string, preserveCurrentPrice: boolean, startDate: string | null): Promise<string> {
     const body = await this.json("POST", "/v1/subscriptionPrices", {
       data: {
@@ -470,6 +480,10 @@ export class AppStore {
           subscriptionPricePoint: { data: { type: "subscriptionPricePoints", id: pricePointId } },
         },
       },
+    }).catch((err) => {
+      const earliest = err instanceof GitdexError && /on or after (\d{4}-\d{2}-\d{2})/.exec(String(err.details?.store_message ?? ""));
+      if (earliest) err.details = { ...err.details, earliest_start_date: earliest[1] };
+      throw err;
     });
     return String(body?.data?.id ?? "");
   }

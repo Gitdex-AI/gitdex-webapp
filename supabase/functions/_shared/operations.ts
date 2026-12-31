@@ -1120,7 +1120,7 @@ export const OPERATIONS: Operation[] = [
     name: "growth_set_subscription_price",
     title: "Change a subscription price",
     description:
-      "Change the price of one auto-renewable subscription of a connected app, for the United States storefront (USD); other storefronts keep their price. USE WHEN the numbers support a price test and you can state the reason. NEEDS a mandate that allows price changes; the price must be inside the owner's range and must be one of the store's price points (the error lists the nearest). By default existing subscribers keep their current price. SIDE EFFECT: real customers are charged the new price from the start date. A price that has taken effect cannot be withdrawn, only replaced by another change. REQUIRES sign-in. FLOW: call WITHOUT confirmed for the preview, follow its instruction (ask the owner, or with autonomy 'auto' confirm and report), then call with confirmed=true and the same idempotency_key. Never change a price twice before the first change was measured. The app's website may state the old price: hand that to the code client with growth_create_task. Recovery: FORBIDDEN = outside the mandate, do not retry; tell the owner.",
+      "Change the price of one auto-renewable subscription of a connected app, for the United States storefront (USD); other storefronts keep their price. USE WHEN the numbers support a price test and you can state the reason. NEEDS a mandate that allows price changes; the price must be inside the owner's range and must be one of the store's price points (the error lists the nearest). By default existing subscribers keep their current price. SIDE EFFECT: real customers are charged the new price from the start date, which is never today for an approved subscription: the preview and the result state it, and measure_after_days counts from it. Until then growth_get_status shows the old price as current and the new one under scheduled. A price that has taken effect cannot be withdrawn, only replaced by another change. REQUIRES sign-in. FLOW: call WITHOUT confirmed for the preview, follow its instruction (ask the owner, or with autonomy 'auto' confirm and report), then call with confirmed=true and the same idempotency_key. Never change a price twice before the first change was measured. The app's website may state the old price: hand that to the code client with growth_create_task. Recovery: FORBIDDEN = outside the mandate, do not retry; tell the owner. VALIDATION_FAILED on start_date names the earliest date: retry with it or without start_date.",
     access: "user",
     kind: "write",
     confirm: true,
@@ -1136,7 +1136,7 @@ export const OPERATIONS: Operation[] = [
       subscription_id: str("Subscription ID from growth_get_status."),
       price: { type: "number", description: "New price in USD, e.g. 4.99. Must be a store price point." },
       keep_price_for_existing_subscribers: { type: "boolean", description: "Default true: current subscribers keep what they pay." },
-      start_date: str("Optional future start date, YYYY-MM-DD. Default: now."),
+      start_date: str("Optional start date, YYYY-MM-DD. Default: the first day the store accepts for an approved subscription, about two days ahead; the preview shows it. An earlier date is refused with the earliest one."),
       reason: str("One or two sentences: which number led to this change and what you expect it to do.", { maxLength: 300 }),
       measure_after_days: { type: "integer", minimum: 1, maximum: 60, default: 14, description: "When to measure the effect." },
     },

@@ -504,12 +504,16 @@ export function changePreview(app: AppRow, details: Record<string, unknown>, aut
 export async function recordChange(
   ctx: Ctx,
   app: AppRow,
-  change: { kind: string; summary: string; reason: string | null; before: unknown; after: unknown; status: string; measureDays: number | null; reverts?: string },
+  change: {
+    kind: string; summary: string; reason: string | null; before: unknown; after: unknown; status: string; measureDays: number | null; reverts?: string;
+    /** The day the change reaches users when that is later than now (YYYY-MM-DD): the measurement counts from it. */
+    effectiveOn?: string | null;
+  },
 ): Promise<string> {
   const inserted = await ctx.db.query(
     `insert into growth_changes (app_id, user_id, kind, summary, reason, before, after, status, reverts_change_id, measure_after, client_id)
      values ($1::text, $2::uuid, $3::text, $4::text, $5::text, $6::text::jsonb, $7::text::jsonb, $8::text, $9::text,
-       now() + make_interval(days => $10::int), $11::text) returning id`,
+       coalesce($12::date::timestamptz, now()) + make_interval(days => $10::int), $11::text) returning id`,
     [
       app.id,
       app.user_id,
@@ -522,6 +526,7 @@ export async function recordChange(
       change.reverts ?? null,
       change.measureDays,
       ctx.client.slice(0, 120),
+      change.effectiveOn ?? null,
     ],
   );
   const id = String(inserted[0].id);
@@ -721,6 +726,42 @@ async function resolvePrice(
   return { subscription, current, pricePointId: point.id };
 }
 
+// A subscription in one of these states was never approved: its price is still its first one and is set without a date.
+const NEVER_APPROVED = new Set(["MISSING_METADATA", "READY_TO_SUBMIT", "WAITING_FOR_REVIEW", "IN_REVIEW", "DEVELOPER_ACTION_NEEDED", "PENDING_BINARY_APPROVAL", "REJECTED"]);
+
+/**
+ * The first day a price change can probably start. Apple does not document the rule; on 2026-12-31 22:31 UTC it took
+ * 2027-01-02 and refused 2027-01-01, which fits two days after today in UTC as well as in Pacific time. This takes the
+ * earlier of the two, so nothing the store would take is refused here, and the store's own answer settles the rest.
+ */
+function earliestPriceStart(ctx: Ctx): string {
+  return isoDay(new Date(today(ctx).getTime() - 8 * 3600000 + 2 * 86400000));
+}
+
+/** When a new price starts: the day asked for, else the first day the store takes; null = at once, as a first price. */
+function priceStart(ctx: Ctx, subscription: { state: string | null }, asked: string | null): string | null {
+  if (asked) return asked;
+  return subscription.state && NEVER_APPROVED.has(subscription.state) ? null : earliestPriceStart(ctx);
+}
+
+/** Sends the price. With no day asked for, a day the store finds too early is replaced once by the one it names. */
+async function placePrice(store: AppStore, subscriptionId: string, pricePointId: string, keep: boolean, start: string | null, asked: boolean) {
+  const send = (day: string | null) => store.createPrice(subscriptionId, pricePointId, keep, day);
+  try {
+    return { id: await send(start), start };
+  } catch (err) {
+    const earliest = err instanceof GitdexError ? err.details?.earliest_start_date : undefined;
+    if (typeof earliest !== "string") throw err;
+    if (asked) {
+      throw new GitdexError("VALIDATION_FAILED", "The store does not start a price change that early. Nothing was changed.", {
+        fields: [{ field: "start_date", issue: `must be on or after ${earliest}` }],
+        earliest_start_date: earliest,
+      });
+    }
+    return { id: await send(earliest), start: earliest };
+  }
+}
+
 export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: WriteOptions) {
   const actor = requireActor(ctx);
   const v = new Validator(input);
@@ -731,9 +772,9 @@ export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: Write
   const startDate = v.str("start_date", { max: 10 });
   const reason = v.str("reason", { required: true, min: 10, max: 300 });
   const measureDays = v.int("measure_after_days", { min: 1, max: 60, fallback: 14 });
-  if (startDate && (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || startDate <= isoDay(today(ctx)))) {
-    v.fail("start_date", "must be a future date as YYYY-MM-DD; leave out to start now");
-  }
+  const earliest = earliestPriceStart(ctx);
+  if (startDate && (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || Number.isNaN(Date.parse(startDate)))) v.fail("start_date", "must be a date as YYYY-MM-DD");
+  else if (startDate && startDate < earliest) v.fail("start_date", `must be on or after ${earliest}; leave out for the first day the store accepts`);
   v.done();
 
   const app = await loadApp(ctx, actor, appId!);
@@ -745,7 +786,14 @@ export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: Write
       fields: [{ field: "price", issue: "equal to the current price" }],
     });
   }
+  const pending = resolved.current.scheduled.find((s) => Math.abs(Number(s.price) - price!) < 0.0001);
+  if (pending) {
+    throw new GitdexError("VALIDATION_FAILED", `Nothing to change: this price is already scheduled to start on ${pending.start_date}.`, {
+      fields: [{ field: "price", issue: `already scheduled from ${pending.start_date}` }],
+    });
+  }
   const raises = currentValue !== null && price! > currentValue;
+  const start = priceStart(ctx, resolved.subscription, startDate);
 
   if (!opts.confirmed) {
     throw changePreview(app, {
@@ -755,7 +803,13 @@ export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: Write
         storefront: "United States (USD). Other storefronts keep their current price.",
         from: resolved.current.current,
         to: price!.toFixed(2),
-        starts: startDate ?? "now",
+        starts: start ?? "now",
+        ...(start && !startDate
+          ? { starts_note: "The first day the store is expected to accept. If it asks for a later day, that day is used and returned." }
+          : !start
+          ? { starts_note: "This subscription was never approved, so this replaces its first price at once." }
+          : {}),
+        ...(resolved.current.scheduled.length ? { already_scheduled: resolved.current.scheduled } : {}),
         existing_subscribers: keepForExisting
           ? "keep paying their current price"
           : raises
@@ -770,7 +824,7 @@ export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: Write
     });
   }
 
-  const storePriceId = await store.createPrice(resolved.subscription.id, resolved.pricePointId, keepForExisting, startDate);
+  const placed = await placePrice(store, resolved.subscription.id, resolved.pricePointId, keepForExisting, start, !!startDate);
   const changeId = await recordChange(ctx, app, {
     kind: "price",
     summary: `Price of "${resolved.subscription.name}": ${resolved.current.current ?? "?"} -> ${price!.toFixed(2)} USD`,
@@ -781,13 +835,15 @@ export async function setSubscriptionPrice(ctx: Ctx, input: unknown, opts: Write
       price: price!.toFixed(2),
       territory: PRICE_TERRITORY,
       keep_price_for_existing_subscribers: keepForExisting,
-      start_date: startDate,
-      store_price_id: storePriceId,
+      start_date: placed.start,
+      store_price_id: placed.id,
     },
     status: "applied",
     measureDays,
+    effectiveOn: placed.start,
   });
-  return { change_id: changeId, status: "applied", subscription_id: resolved.subscription.id, price: price!.toFixed(2), starts: startDate ?? "now", measure_after_days: measureDays,
+  return { change_id: changeId, status: "applied", subscription_id: resolved.subscription.id, price: price!.toFixed(2), starts: placed.start ?? "now", measure_after_days: measureDays,
+    ...(placed.start ? { measured_from: placed.start } : {}),
     elsewhere: "The app's website and other texts may still state the old price. GitDex does not check them: have them checked with growth_create_task (assignee code).",
   };
 }
@@ -890,25 +946,27 @@ export async function rollbackChange(ctx: Ctx, input: unknown, opts: WriteOption
         undo_of: change.summary,
         from: resolved.current.current,
         to: oldPrice.toFixed(2),
+        starts: priceStart(ctx, resolved.subscription, null) ?? "now",
         note: "This schedules a new price change back to the earlier price. Existing subscribers keep the price they have.",
         reason,
       },
       user_prompt: `Set the price of "${resolved.subscription.name}" back to ${oldPrice.toFixed(2)} USD?`,
     });
   }
-  const storePriceId = await store.createPrice(resolved.subscription.id, resolved.pricePointId, true, null);
+  const placed = await placePrice(store, resolved.subscription.id, resolved.pricePointId, true, priceStart(ctx, resolved.subscription, null), false);
   const id = await recordChange(ctx, app, {
     kind: "rollback",
     summary: `Undo: ${change.summary}`,
     reason,
     before: { subscription_id: subscriptionId, price: resolved.current.current, territory: PRICE_TERRITORY },
-    after: { subscription_id: subscriptionId, price: oldPrice.toFixed(2), territory: PRICE_TERRITORY, store_price_id: storePriceId },
+    after: { subscription_id: subscriptionId, price: oldPrice.toFixed(2), territory: PRICE_TERRITORY, start_date: placed.start, store_price_id: placed.id },
     status: "applied",
     measureDays: 14,
+    effectiveOn: placed.start,
     reverts: change.id,
   });
   await ctx.db.query(`update growth_changes set status = 'rolled_back' where id = $1::text`, [change.id]);
-  return { change_id: id, undone_change_id: change.id, status: "applied", price: oldPrice.toFixed(2) };
+  return { change_id: id, undone_change_id: change.id, status: "applied", price: oldPrice.toFixed(2), starts: placed.start ?? "now" };
 }
 
 export async function listChanges(ctx: Ctx, input: unknown) {

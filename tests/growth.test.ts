@@ -34,6 +34,8 @@ interface Fake {
     liveVersion: string;
     nextVersion: string;
     prices: { id: string; point: string; startDate: string | null; preserved: boolean }[];
+    /** The first day the store takes for a price change of an approved subscription. */
+    earliestPriceStart: string;
     refusePatchOf: string | null;
     rejectKey: boolean;
     /** App Review: state of the version in preparation, its build, and the submission that is open. */
@@ -58,6 +60,7 @@ async function createFake(): Promise<Fake> {
     liveVersion: "1.2.2",
     nextVersion: "1.3.0",
     prices: [{ id: "price-1", point: "pp-299", startDate: null, preserved: false }],
+    earliestPriceStart: "2026-12-22",
     refusePatchOf: null,
     rejectKey: false,
     nextState: "PREPARE_FOR_SUBMISSION",
@@ -211,7 +214,13 @@ async function createFake(): Promise<Fake> {
     }
     if (method === "POST" && pathname === "/v1/subscriptionPrices") {
       const id = `price-${state.prices.length + 1}`;
-      state.prices.push({ id, point: body.data.relationships.subscriptionPricePoint.data.id, startDate: body.data.attributes.startDate ?? "2026-12-20", preserved: false });
+      const startDate = body.data.attributes.startDate;
+      // As the store answers for a subscription that is approved.
+      if (!startDate) return error(409, "Initial price cannot be created again after subscription is approved.");
+      if (startDate < state.earliestPriceStart) return error(409, `The provided start date is invalid. It must be on or after ${state.earliestPriceStart}.`);
+      // Keeping the price for existing subscribers marks the one in effect as preserved from the moment the change is scheduled.
+      if (body.data.attributes.preserveCurrentPrice) for (const p of state.prices) if (!p.startDate || p.startDate <= "2026-12-20") p.preserved = true;
+      state.prices.push({ id, point: body.data.relationships.subscriptionPricePoint.data.id, startDate, preserved: false });
       return json({ data: { type: "subscriptionPrices", id } }, 201);
     }
     if (pathname === "/v1/salesReports") {
@@ -565,22 +574,70 @@ describe("growth endpoint", () => {
     assert.equal(unchanged.data.error.code, "VALIDATION_FAILED");
     assert.equal(fake.calls.filter((c) => c.path === "/v1/subscriptionPrices").length, 0);
 
+    // No date: an approved subscription cannot change price at once, so the first day the store takes is used and shown.
     const key = newKey();
     const preview = await grow("growth_set_subscription_price", { ...base, price: 4.99, idempotency_key: key });
     assert.equal(preview.data.error.code, "CONFIRMATION_REQUIRED");
     assert.equal(preview.data.error.details.preview.from, "2.99");
+    assert.equal(preview.data.error.details.preview.starts, "2026-12-22");
     assert.equal(preview.data.error.details.preview.existing_subscribers, "keep paying their current price");
+    assert.equal(fake.calls.filter((c) => c.path === "/v1/subscriptionPrices").length, 0);
 
+    // A date that is too early is refused in the preview already, with the earliest one.
+    const tooEarly = await grow("growth_set_subscription_price", { ...base, price: 4.99, start_date: "2026-12-21", idempotency_key: newKey() });
+    assert.equal(tooEarly.data.error.code, "VALIDATION_FAILED");
+    assert.match(tooEarly.data.error.details.fields[0].issue, /on or after 2026-12-22/);
+    // The store has the last word: when it asks for a later day than expected, a date that was asked for is refused with
+    // the store's day and nothing is recorded.
+    fake.state.earliestPriceStart = "2026-12-23";
+    const refused = await grow("growth_set_subscription_price", { ...base, price: 4.99, start_date: "2026-12-22", idempotency_key: newKey(), confirmed: true });
+    assert.equal(refused.data.error.code, "VALIDATION_FAILED");
+    assert.equal(refused.data.error.details.earliest_start_date, "2026-12-23");
+    assert.equal(fake.state.prices.length, 1);
+    assert.equal((await h.db.query(`select count(*)::int as n from growth_changes where kind = 'price'`))[0].n, 0);
+
+    // With no date asked for, the store's day is taken instead, returned, and the measurement counts from it.
     const applied = await grow("growth_set_subscription_price", { ...base, price: 4.99, idempotency_key: key, confirmed: true });
     assert.equal(applied.data.status, "applied");
-    const sent = fake.calls.filter((c) => c.path === "/v1/subscriptionPrices").at(-1)!.body.data;
+    assert.equal(applied.data.starts, "2026-12-23");
+    const posts = fake.calls.filter((c) => c.path === "/v1/subscriptionPrices");
+    assert.deepEqual(posts.slice(-2).map((c) => c.body.data.attributes.startDate), ["2026-12-22", "2026-12-23"]);
+    const sent = posts.at(-1)!.body.data;
     assert.equal(sent.attributes.preserveCurrentPrice, true);
     assert.equal(sent.relationships.subscriptionPricePoint.data.id, "pp-499");
     assert.equal(sent.relationships.subscription.data.id, "sub-month");
+    const recorded = (await h.db.query(`select after, to_char(measure_after at time zone 'UTC', 'YYYY-MM-DD') as day from growth_changes where id = $1`, [applied.data.change_id]))[0] as any;
+    assert.equal(recorded.after.start_date, "2026-12-23");
+    assert.equal(recorded.day, "2027-01-06");
+
+    // A price that is scheduled does not hide the one still in effect, also when the store marks that one as preserved.
+    const status = await grow("growth_get_status", { app_id: appId });
+    assert.equal(status.data.subscriptions[0].price.current, "2.99");
+    assert.deepEqual(status.data.subscriptions[0].price.scheduled, [{ price: "4.99", start_date: "2026-12-23" }]);
+    assert.deepEqual(status.data.subscriptions[0].price.records, [
+      { price: "2.99", start_date: null, preserved: true },
+      { price: "4.99", start_date: "2026-12-23", preserved: false },
+    ]);
+    const twice = await grow("growth_set_subscription_price", { ...base, price: 4.99, idempotency_key: newKey(), confirmed: true });
+    assert.equal(twice.data.error.code, "VALIDATION_FAILED");
+    assert.match(twice.data.error.message, /already scheduled to start on 2026-12-23/);
+    const other = await grow("growth_set_subscription_price", { ...base, price: 5.99, idempotency_key: newKey() });
+    assert.equal(other.data.error.details.preview.from, "2.99");
+    assert.deepEqual(other.data.error.details.preview.already_scheduled, [{ price: "4.99", start_date: "2026-12-23" }]);
+
+    // Once the day has come the new price is the current one.
+    const started = fake.state.prices.at(-1)!;
+    started.startDate = "2026-12-19";
+    const later = await grow("growth_get_status", { app_id: appId });
+    assert.equal(later.data.subscriptions[0].price.current, "4.99");
+    assert.deepEqual(later.data.subscriptions[0].price.scheduled, []);
 
     const undo = await grow("growth_rollback_change", { change_id: applied.data.change_id, reason: "Conversion dropped after the increase.", idempotency_key: newKey(), confirmed: true });
     assert.equal(undo.data.price, "2.99");
-    assert.equal(fake.calls.filter((c) => c.path === "/v1/subscriptionPrices").at(-1)!.body.data.relationships.subscriptionPricePoint.data.id, "pp-299");
+    assert.equal(undo.data.starts, "2026-12-23");
+    const back = fake.calls.filter((c) => c.path === "/v1/subscriptionPrices").at(-1)!.body.data;
+    assert.equal(back.relationships.subscriptionPricePoint.data.id, "pp-299");
+    assert.equal(back.attributes.startDate, "2026-12-23");
   });
 
   test("a mandate that forbids a kind of change is final, and 'auto' says so in the preview", async () => {
@@ -633,7 +690,8 @@ describe("growth endpoint", () => {
     const bob = await grow("growth_record_measurement", { change_id: changeId, outcome: "better", note: "Not my change, should not work.", idempotency_key: newKey() }, "bob-oauth");
     assert.equal(bob.data.error.code, "NOT_FOUND");
 
-    await h.db.query(`update growth_apps set last_run_at = now() - interval '5 days' where id = $1`, [appId]);
+    // Counted against the service's clock, which the test holds still, not the database's.
+    await h.db.query(`update growth_apps set last_run_at = $2::timestamptz - interval '5 days' where id = $1`, [appId, new Date(NOW).toISOString()]);
     const stale = await grow("growth_get_due", { app_id: appId });
     assert.equal(stale.data.run.schedule_looks_stopped, true);
     assert.ok(stale.data.schedule);
